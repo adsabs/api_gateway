@@ -22,12 +22,32 @@ def app(request):
             "BOOTSTRAP_TOKEN_EXPIRES": 3600,
             "PROXY_SERVICE_ALLOWED_HEADERS": ["test_allowed_header"],
             "LIMITER_SERVICE_SCALING_COST_ENABLED": False,
+            # MCP OAuth on, as in local dev (config.py leaves it off by default)
+            "MCP_OAUTH_ISSUER": "http://localhost:5000/v1",
         },
         name=request.node.name,
     )
 
     with app.app_context():
         yield app
+
+
+@pytest.fixture()
+def make_app():
+    # Builds a fresh app for tests that need their own settings (the app fixture above is
+    # shared by the module). Minimal base on purpose: e.g. TRAP_BAD_REQUEST_ERRORS would
+    # turn the CSRF 400 into an exception.
+    def _make_app(**overrides):
+        settings = {
+            "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
+            "PROXY_SERVICE_WEBSERVICES": {},
+            # MCP OAuth on, as in local dev; pass MCP_OAUTH_ISSUER=None to test it off
+            "MCP_OAUTH_ISSUER": "http://localhost:5000/v1",
+        }
+        settings.update(overrides)
+        return create_app(**settings)
+
+    return _make_app
 
 
 @pytest.fixture(autouse=True)
