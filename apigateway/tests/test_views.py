@@ -8,7 +8,7 @@ from flask_login import current_user, login_user
 from marshmallow import ValidationError
 from werkzeug.exceptions import Unauthorized
 
-from apigateway import views
+from apigateway import mcp_oauth, views
 from apigateway.email_templates import EmailChangedNotification, VerificationEmail
 from apigateway.models import AnonymousUser, EmailChangeRequest, User
 from apigateway.schemas import bootstrap_response
@@ -199,6 +199,46 @@ class TestCSRFView:
             data, status_code = csrf_view.get()
             assert status_code == 200
             assert "csrf" in data
+
+
+class TestAuthorizationServerMetadataView:
+    @pytest.fixture
+    def client(self, make_app):
+        # Own app: the shared one only allows a test header, so Content-Type would be removed
+        return make_app().test_client()
+
+    def test_get(self, client):
+        # An app's web page on another site reads the document
+        response = client.get(
+            mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH, headers={"Origin": "https://claude.ai"}
+        )
+
+        assert response.status_code == 200
+        assert response.get_json()["issuer"] == "http://localhost:5000/v1"
+        # Any origin may read it, and no cookies are involved
+        assert response.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Access-Control-Allow-Credentials" not in response.headers
+
+    def test_get_issuer_not_set(self, make_app):
+        # No issuer = MCP OAuth off (prod until the release): nothing is published
+        client = make_app(MCP_OAUTH_ISSUER=None).test_client()
+
+        response = client.get(mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH)
+
+        assert response.status_code == 404
+
+    def test_options_allows_mcp_header(self, client):
+        # A browser app asks first whether it may send MCP-Protocol-Version
+        headers = {
+            "Origin": "https://claude.ai",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "mcp-protocol-version",
+        }
+
+        response = client.options(mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH, headers=headers)
+
+        assert response.headers["Access-Control-Allow-Origin"] == "*"
+        assert "mcp-protocol-version" in response.headers["Access-Control-Allow-Headers"].lower()
 
 
 class TestOAuthProtectedView:

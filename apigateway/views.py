@@ -18,6 +18,7 @@ from werkzeug.security import gen_salt
 
 from apigateway import email_templates as templates
 from apigateway import exceptions, extensions, schemas
+from apigateway.mcp_oauth import authorization_server_metadata
 from apigateway.models import (
     EmailChangeRequest,
     OAuth2Client,
@@ -188,6 +189,23 @@ class StatusView(Resource):
 
     def get(self):
         return {"app": current_app.name, "status": "online"}, 200
+
+
+class AuthorizationServerMetadataView(Resource):
+    """MCP OAuth: publishes the gateway's sign-in settings for apps (RFC 8414).
+
+    CORS for this path is set in app.py (register_extensions): any origin may read it.
+    """
+
+    def get(self):
+        # No issuer means MCP OAuth is off in this env: answer as if the route did not exist
+        if not current_app.config.get("MCP_OAUTH_ISSUER"):
+            abort(404)
+        # Only at the site root (RFC 8414 §3.1). Under the /v1 mount (script_root "/v1")
+        # the same route would also answer /v1/.well-known/..., a URL no app should use.
+        if request.script_root:
+            abort(404)
+        return authorization_server_metadata(), 200
 
 
 class OAuthProtectedView(Resource):

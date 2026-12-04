@@ -18,7 +18,8 @@ packages = ["apigateway"]
 
 dependencies = [
     'adsmutils@git+https://github.com/adsabs/ADSMicroserviceUtils.git@v1.3.0',
-    'authlib==1.2.1',
+    # MCP OAuth needs authlib 1.9 (PKCE, token exchange, revocation fixes). Needs Python >= 3.10.
+    'authlib==1.9.10',
     'alembic==1.12.0',
     'flask-limiter==3.5.1',
     'flask-marshmallow==0.14.0',
@@ -58,6 +59,8 @@ dev = [
     'coverage==6.2',
     'pytest-cov==3.0.0',
     'pytest-cookies==0.6.1',
+    # Postgres driver. The tests cannot start without it (SQLAlchemy loads it for the default DB URL).
+    'psycopg2-binary==2.9.13',
 ]
 
 [tool.pytest.ini_options]

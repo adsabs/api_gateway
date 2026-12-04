@@ -6,6 +6,7 @@ from flask_sqlalchemy import SQLAlchemy as FlaskSQLAlchemy
 from flask_talisman import Talisman
 from flask_wtf import CSRFProtect
 
+from apigateway.mcp_oauth import GatewayIssuerParameter
 from apigateway.models import base_model
 from apigateway.services import (
     AuthService,
@@ -25,6 +26,9 @@ ma = Marshmallow()
 # Auth
 login_manager = LoginManager()
 oauth2_server = AuthorizationServer()
+# MCP OAuth: add `iss` to sign-in redirects. Registered here, once, because
+# create_app() can run many times (tests) and each call would add it again.
+oauth2_server.register_extension(GatewayIssuerParameter())
 
 # Security
 csrf = CSRFProtect()
