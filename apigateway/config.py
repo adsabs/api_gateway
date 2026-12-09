@@ -82,6 +82,75 @@ MCP_OAUTH_RESOURCE = "http://localhost:8000/mcp"
 # Scopes we publish in metadata. mcp:write also covers sharing, transfer and library delete.
 # Must equal scix-mcp's SCIX_OAUTH_SCOPES_SUPPORTED (src/oauth.ts).
 MCP_OAUTH_SCOPES_SUPPORTED = ["mcp:read", "mcp:write"]
+# Apps that may sign in (plan Q2: an allowlist at launch). One entry per app: a stable key
+# (stored on the app's rows), the exact host and the exact path patterns. "{id}" in a path
+# is one segment of letters, digits, "_" or "-", except the values in "reserved_ids"; that
+# list keeps Codex's /oauth/codex/... URLs from matching ChatGPT's {id} pattern.
+# Claude web, GitHub Copilot CLI, Zed and Google Antigravity were added on 2026-12-07
+# (user), after their documents passed our checks; VS Code Insiders is off at launch. To add
+# a QA-only entry, set the whole list as a JSON env var.
+MCP_OAUTH_ALLOWLIST = [
+    {
+        "key": "claude-code",
+        "host": "claude.ai",
+        "paths": ["/oauth/claude-code-client-metadata"],
+    },
+    {
+        "key": "claude",
+        "host": "claude.ai",
+        "paths": ["/oauth/mcp-oauth-client-metadata"],
+    },
+    {
+        "key": "codex",
+        "host": "chatgpt.com",
+        "paths": ["/oauth/codex/client.json", "/oauth/codex/{id}/client.json"],
+    },
+    {
+        "key": "chatgpt",
+        "host": "chatgpt.com",
+        "paths": ["/oauth/client.json", "/oauth/{id}/client.json"],
+        "reserved_ids": ["codex"],
+    },
+    {
+        "key": "vscode",
+        "host": "vscode.dev",
+        "paths": ["/oauth/client-metadata.json"],
+    },
+    {
+        "key": "copilot-cli",
+        "host": "github.com",
+        "paths": ["/copilot/cli/client-metadata.json"],
+    },
+    {
+        "key": "zed",
+        "host": "zed.dev",
+        "paths": ["/oauth/client-metadata.json"],
+    },
+    {
+        "key": "antigravity",
+        "host": "antigravity.google",
+        "paths": ["/oauth/client-metadata.json"],
+    },
+]
+# Limits for downloading an app's metadata document (CIMD), plan task 2.5 and card 2.6.
+# Seconds to wait to connect, and for each read of the reply (not a total for the download).
+MCP_OAUTH_CIMD_TIMEOUT_SECONDS = 5
+# Largest document accepted, counted after decompression ("5 KB", CIMD draft 10.11).
+MCP_OAUTH_CIMD_MAX_BYTES = 5000
+# At most this many new downloads per app host per minute, one count shared by all pods in
+# Redis. If Redis is down there are no downloads (no in-memory fallback).
+MCP_OAUTH_CIMD_FETCHES_PER_HOST_PER_MINUTE = 10
+# At most this many downloads per signed-in user per minute, counted before the host
+# count, so one account (or one browser that a cross-site page drives) cannot use up a
+# host's shared count. The plan sets no number; 3 is a provisional value until the team
+# decides.
+MCP_OAUTH_CIMD_FETCHES_PER_USER_PER_MINUTE = 3
+# Website pages /authorize sends the browser to, on the issuer's own host (scixplorer.org).
+# The login page (nectar) returns to the relative path in its "next" parameter after login.
+MCP_OAUTH_LOGIN_PATH = "/user/account/login"
+# The sign-in error page (nectar, card 3.5) gets ?error=<fixed code> and nothing else.
+# Not built yet: the path is a placeholder until nectar names it.
+MCP_OAUTH_ERROR_PAGE_PATH = "/user/account/oauth-error"
 
 # Session
 PERMANENT_SESSION_LIFETIME = 3600 * 24 * 365.25  # 1 year in seconds

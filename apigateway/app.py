@@ -77,6 +77,8 @@ def register_extensions(app: Flask):
     extensions.cache_service.init_app(app)
     extensions.kakfa_producer_service.init_app(app)
     extensions.storage_service.init_app(app, extensions.redis_service)
+    # MCP OAuth: its own Redis client, no in-memory fallback (see its init_app)
+    extensions.client_metadata_service.init_app(app)
     extensions.talisman.init_app(app, force_https=False)
     extensions.csrf.init_app(app)
 
@@ -232,6 +234,11 @@ def register_views(flask_api: Api):
     flask_api.add_resource(
         views.AuthorizationServerMetadataView, mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH
     )
+    # MCP OAuth phase 2. Answers 404 while MCP_OAUTH_ISSUER is unset.
+    # GET /oauth/authorize: an app (Claude Code, ChatGPT...) starts a user's sign-in here. It
+    # checks the app's client_id URL, sends a signed-out user to the website login, gets a
+    # checked copy of the app's document and checks redirect_uri against it.
+    flask_api.add_resource(views.AuthorizeView, mcp_oauth.AUTHORIZE_PATH)
 
 
 def create_app(**config):

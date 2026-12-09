@@ -65,3 +65,20 @@ class Oauth2HttpError(HTTPException):
 
     def get_headers(self, environ=None, scope=None):
         return self.headers
+
+
+class CimdError(Exception):
+    """
+    Exception raised when an MCP app's client_id is refused or its metadata download fails
+
+    `code` is one of the fixed codes in cimd.py, shown on the website's error page.
+    `kind` picks the log line (card 2.6f): cimd.LIMIT_HIT is our own limit (a warning, not
+    the alert line), cimd.REDIS_DOWN stops every new download (its own alert text), and
+    cimd.CLIENT_ID_MISMATCH gets its own alert. None is every other refusal or failure.
+    """
+
+    def __init__(self, code: str, reason: str, kind: str = None):
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+        self.kind = kind

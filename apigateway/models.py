@@ -1,3 +1,4 @@
+import time
 from typing import List
 
 import sqlalchemy as sa
@@ -12,6 +13,8 @@ from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship
 from werkzeug.datastructures import ImmutableList
 from werkzeug.security import gen_salt
+
+from apigateway.cimd import COPY_FRESH_SECONDS
 
 base_model = declarative_base()
 
@@ -104,14 +107,37 @@ class OAuth2Client(base_model, OAuth2ClientMixin):
     __tablename__ = "oauth2client"
 
     id = sa.Column(sa.Integer, primary_key=True, autoincrement=True)
+    # Text, not authlib's VARCHAR(48): an MCP app's client_id is its document URL
+    # (Claude Code's has 51 characters). Unique, because one row is shared by all users of
+    # an app and /authorize inserts it with an upsert.
+    client_id = sa.Column(sa.Text, index=True, unique=True)
     user_id = sa.Column(
         sa.String, sa.ForeignKey("user.fs_uniquifier", ondelete="CASCADE"), index=True
     )
     ratelimit_multiplier = sa.Column(sa.Float, default=1.0)
     individual_ratelimit_multipliers = sa.Column(sa.JSON)
     last_activity = sa.Column(sa.DateTime, nullable=True)
+    # MCP OAuth (CIMD): the last good copy of the app's metadata document, kept as the app
+    # sent it. /authorize checks redirect_uri against it.
+    cimd_document = sa.Column(sa.JSON, nullable=True)
+    # When the copy was downloaded. It stays fresh for COPY_FRESH_SECONDS.
+    # The MCP OAuth time columns are Unix seconds (Integer), not DateTime like the gateway's
+    # own columns above: authlib's token and code columns (issued_at, expires_in, auth_time)
+    # are Unix seconds, so every OAuth time in these tables has one unit.
+    cimd_fetched_at = sa.Column(sa.Integer, nullable=True)
+    # The allowlist entry this row belongs to (for example "chatgpt"). /authorize uses the
+    # stored copy only while the row's key is still the URL's entry.
+    allowlist_key = sa.Column(sa.String(64), nullable=True)
 
     user = relationship("User")
+
+    def cimd_copy_is_fresh(self, max_age: int = COPY_FRESH_SECONDS) -> bool:
+        """True if the stored document copy is younger than max_age seconds.
+
+        Only /authorize asks this: with the default, to skip the download; with
+        STALE_COPY_SECONDS, when the download failed.
+        """
+        return int(time.time()) < self.cimd_fetched_at + max_age
 
     def gen_salt(self):
         self.reset_client_id()

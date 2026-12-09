@@ -7,9 +7,11 @@ import math
 import os
 import re
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
-from typing import Callable, Tuple
+from typing import Callable, Iterator, Tuple
 from urllib.parse import urljoin
 
 import requests
@@ -27,13 +29,15 @@ from flask_security import Security, SQLAlchemyUserDatastore
 from itsdangerous import URLSafeTimedSerializer
 from kafka import KafkaProducer
 from redis import Redis, StrictRedis
-from redis.exceptions import ConnectionError, TimeoutError
+from redis.exceptions import ConnectionError, RedisError, TimeoutError
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from werkzeug.datastructures import Headers
 from werkzeug.security import gen_salt
 
-from apigateway import extensions
-from apigateway.exceptions import NoClientError, NotFoundError, ValidationError
+from apigateway import cimd, extensions
+from apigateway.exceptions import CimdError, NoClientError, NotFoundError, ValidationError
+from apigateway.mcp_oauth import mcp_oauth_enabled, oauth_reply_headers
 from apigateway.models import AnonymousUser, OAuth2Client, OAuth2Token, Role, User
 from apigateway.utils import GatewayResourceProtector, ProxyView
 
@@ -414,10 +418,11 @@ class ProxyService(GatewayService):
 
         @app.after_request
         def _after_request_hook(response: Response):
+            # MCP OAuth endpoints (/oauth/...) keep the headers OAuth requires, decided by path
+            # so no single view has to remember it (mcp_oauth.oauth_reply_headers).
+            kept_headers = set(self.allowed_headers) | set(oauth_reply_headers(request.path))
             filtered_headers = {
-                key: value
-                for key, value in response.headers.items()
-                if key in self.allowed_headers
+                key: value for key, value in response.headers.items() if key in kept_headers
             }
 
             response.headers.clear()
@@ -853,6 +858,10 @@ class LimiterService(GatewayService, Limiter):
             return get_remote_address()
 
 
+# Used when REDIS_SERVICE_URL is not set, by RedisService and ClientMetadataService
+DEFAULT_REDIS_URL = "redis://redis:6379/0"
+
+
 class RedisService(GatewayService):
     """A service class for interacting with a Redis database.
 
@@ -872,7 +881,7 @@ class RedisService(GatewayService):
     def init_app(self, app: Flask):
         super().init_app(app)
 
-        redis_url = self.get_service_config("URL", "redis://redis:6379/0")
+        redis_url = self.get_service_config("URL", DEFAULT_REDIS_URL)
         self._redis_client = self._provider_class.from_url(redis_url, **self._provider_kwargs)
 
     def alive(self) -> bool:
@@ -1457,3 +1466,288 @@ class KafkaProducerService(GatewayService):
 
     def __delitem__(self, name):
         del self._producer[name]
+
+
+class ClientMetadataService(GatewayService):
+    """MCP OAuth: the apps that sign in with a client_id URL (CIMD), and their client rows.
+
+    Checks an app's client_id URL, downloads its metadata document and keeps one shared
+    client row per app (plan Q5, card 2.8). Only /authorize downloads the document, and
+    only for a signed-in user (card 2.5f, built by the caller). The rules themselves
+    (allowlist, URL check, safe download, document check) are in cimd.py.
+
+    Settings are MCP_OAUTH_* (the service name), like phase 1, so every MCP OAuth setting
+    has one prefix.
+    """
+
+    def __init__(self, name: str = "MCP_OAUTH"):
+        super().__init__(name)
+        self.allowlist = cimd.Allowlist(())
+
+    def init_app(self, app: Flask, redis_client=None):
+        """Reads the settings and builds the allowlist.
+
+        Args:
+            app (Flask): The Flask application to initialize.
+            redis_client (optional): A plain Redis client for the fetch limits. Tests pass
+                their own; by default the service makes one from REDIS_SERVICE_URL.
+        """
+        super().init_app(app)
+        if redis_client is None:
+            # A client of its own, with a short socket timeout: the shared client has none,
+            # so a Redis that accepts connections but never answers would hold /authorize
+            # with no end. A timeout is a RedisError, so the limits fail closed.
+            # A plain StrictRedis, not a RedisService: a second RedisService would register
+            # itself as app.redis_service and replace the shared one, also with MCP OAuth off.
+            redis_client = StrictRedis.from_url(
+                app.config.get("REDIS_SERVICE_URL", DEFAULT_REDIS_URL),
+                socket_timeout=cimd.REDIS_TIMEOUT_SECONDS,
+                socket_connect_timeout=cimd.REDIS_TIMEOUT_SECONDS,
+            )
+        self._redis_client = redis_client
+        # Off (MCP_OAUTH_ISSUER unset): empty allowlist, so every client_id is refused and the
+        # Redis client never connects. On: parse_allowlist checks the allowlist's shape here.
+        enabled = mcp_oauth_enabled(app.config)
+        entries = cimd.parse_allowlist(self.get_service_config("ALLOWLIST")) if enabled else ()
+        self.allowlist = cimd.Allowlist(entries)
+
+    def check_client_id(self, client_id) -> cimd.AllowlistEntry:
+        """Checks an app's client_id URL against the URL rules and the allowlist (cards 2.3, 2.4).
+
+        Args:
+            client_id: The client_id query parameter, as the app sent it.
+
+        Returns:
+            cimd.AllowlistEntry: The allowlist entry the URL belongs to.
+
+        Raises:
+            CimdError: INVALID_CLIENT_ID or APP_NOT_ALLOWED.
+        """
+        return cimd.check_client_id_url(client_id, self.allowlist, self._logger)
+
+    def fetch_document(self, client_id: str, host: str, user_key: str) -> cimd.FetchedDocument:
+        """Downloads and parses the app's document, within the fetch limits (card 2.6).
+
+        Sign-ins of other apps and existing tokens are not affected by a failure; the
+        caller shows "try again in a minute".
+
+        Args:
+            client_id (str): The app's client_id URL, already checked by check_client_id.
+            host (str): The host of its allowlist entry; the host's fetch limit counts it.
+            user_key (str): The signed-in user who caused the download (their
+                fs_uniquifier); the download counts against that user's limit.
+
+        Returns:
+            cimd.FetchedDocument: The parsed document and when it was downloaded.
+
+        Raises:
+            CimdError: TRY_AGAIN_LATER when a limit is hit, Redis is down or the download
+                fails.
+        """
+        try:
+            # The user's own count first: a refused attempt then takes no slot of the
+            # host's count, which all users share.
+            with self._user_slot(user_key):
+                self._count_host_download(host)
+                document = cimd.download_document(
+                    client_id,
+                    timeout=self.get_service_config("CIMD_TIMEOUT_SECONDS"),
+                    max_bytes=self.get_service_config("CIMD_MAX_BYTES"),
+                )
+        except CimdError as error:
+            if error.kind == cimd.REDIS_DOWN:
+                # Redis down: no new sign-in can download, so its own alert text (card 2.6f)
+                self._logger.error("MCP OAuth CIMD Redis unavailable: %s", error.reason)
+            elif error.kind == cimd.LIMIT_HIT:
+                # Our own limit, not a broken app: a warning, not the alert line
+                self._logger.warning("MCP OAuth CIMD fetch refused: %s", error.reason)
+            else:
+                # One fixed text, so an alert can match on it (card 2.6f).
+                self._logger.error("MCP OAuth CIMD fetch failed: %r %s", client_id, error.reason)
+            raise
+        return cimd.FetchedDocument(document=document, fetched_at=int(time.time()))
+
+    def check_document(self, document: dict, client_id: str) -> None:
+        """Checks the app's document (card 2.7a), with an ERROR log line for each refusal.
+
+        An allowlisted app with a bad document blocks every new sign-in of that app, so both
+        log texts are meant for an alert. A client_id mismatch revokes nothing on its own.
+
+        Args:
+            document (dict): The parsed metadata document.
+            client_id (str): The client_id URL the document was downloaded from.
+
+        Raises:
+            CimdError: INVALID_CLIENT_METADATA; kind CLIENT_ID_MISMATCH when the document
+                names another client_id.
+        """
+        try:
+            cimd.validate_document(document, client_id)
+        except CimdError as error:
+            mismatch = error.kind == cimd.CLIENT_ID_MISMATCH
+            what = "client_id mismatch" if mismatch else "document invalid"
+            self._logger.error("MCP OAuth CIMD %s: %r %s", what, client_id, error.reason)
+            raise
+
+    def client_for_authorize(
+        self, client_id: str, entry: cimd.AllowlistEntry, redirect_uri, user_key: str
+    ) -> OAuth2Client:
+        """The app's row with a fresh, checked copy of its document (cards 2.6a, 2.7, 2.8a).
+
+        A fresh copy (less than 5 minutes old) skips the download. Otherwise the document
+        is downloaded with no database transaction open, checked, then the redirect_uri is
+        checked, and only then is the copy stored (the plan's order: validate, redirect,
+        store). If the download is refused or fails, a copy less than 1 hour old is used
+        instead (plan Q6b); a downloaded document that fails the check is still refused.
+        Only /authorize calls this, and only for a signed-in user (card 2.5f).
+
+        Args:
+            client_id (str): The app's client_id URL, already checked by check_client_id.
+            entry (cimd.AllowlistEntry): The allowlist entry check_client_id returned.
+            redirect_uri: The redirect_uri query parameter.
+            user_key (str): The signed-in user's fs_uniquifier; a download counts against
+                that user.
+
+        Returns:
+            OAuth2Client: The app's shared client row.
+
+        Raises:
+            CimdError: Any refusal of the download, the document or redirect_uri.
+        """
+        client = self._rows_by_client_id(client_id).first()
+        same_app = client is not None and client.allowlist_key == entry.key
+        if same_app and client.cimd_copy_is_fresh():
+            self._check_redirect_uri(redirect_uri, client.cimd_document["redirect_uris"], client_id)
+            return client
+        stale_copy_usable = same_app and client.cimd_copy_is_fresh(
+            max_age=cimd.STALE_COPY_SECONDS
+        )
+        # End the read transaction, so no database connection waits on the download (up to 5 s)
+        extensions.db.session.commit()
+        try:
+            fetched = self.fetch_document(client_id, entry.host, user_key=user_key)
+        except CimdError:
+            # Refused by a limit or failed (already logged): the copy under 1 hour old serves.
+            # A redirect_uri it does not list may be new in the app's document, so the
+            # download's own error (try again later) stands, not invalid_redirect_uri.
+            listed = stale_copy_usable and cimd.redirect_uri_allowed(
+                redirect_uri, client.cimd_document["redirect_uris"], client_id
+            )
+            if not listed:
+                raise
+            return client
+        self.check_document(fetched.document, client_id)
+        self._check_redirect_uri(redirect_uri, fetched.document["redirect_uris"], client_id)
+        return self.store_document(client_id, entry, fetched)
+
+    def store_document(
+        self, client_id: str, entry: cimd.AllowlistEntry, fetched: cimd.FetchedDocument
+    ) -> OAuth2Client:
+        """Inserts or updates the app's one shared row with the downloaded document.
+
+        The unique index on client_id keeps one row per app. If another pod inserts the row
+        between our update and our insert, the insert fails on the index and we update instead.
+
+        Args:
+            client_id (str): The app's client_id URL.
+            entry (cimd.AllowlistEntry): The allowlist entry of the app.
+            fetched (cimd.FetchedDocument): The checked document and its download time.
+
+        Returns:
+            OAuth2Client: The app's shared client row, as stored.
+        """
+        values = {
+            "cimd_document": fetched.document,
+            "cimd_fetched_at": fetched.fetched_at,
+            "allowlist_key": entry.key,
+        }
+        session = extensions.db.session
+        for attempt in range(2):
+            if not self._rows_by_client_id(client_id).update(values, synchronize_session=False):
+                session.add(
+                    OAuth2Client(
+                        client_id=client_id, client_id_issued_at=fetched.fetched_at, **values
+                    )
+                )
+            try:
+                session.commit()
+                break
+            except IntegrityError:
+                session.rollback()
+                if attempt:
+                    raise
+        return self._rows_by_client_id(client_id).one()
+
+    def _rows_by_client_id(self, client_id: str):
+        """Query for the client row with this client_id (unique index: at most one row)."""
+        return OAuth2Client.query.filter_by(client_id=client_id)
+
+    def _check_redirect_uri(self, redirect_uri, listed_uris, client_id: str) -> None:
+        """CimdError(INVALID_REDIRECT_URI) unless the document lists redirect_uri (card 2.7c-d)."""
+        if not cimd.redirect_uri_allowed(redirect_uri, listed_uris, client_id):
+            raise CimdError(
+                cimd.INVALID_REDIRECT_URI, "redirect_uri is not listed in the document"
+            )
+
+    @contextmanager
+    def _user_slot(self, user_key: str) -> Iterator[None]:
+        """At most N downloads per signed-in user per minute, shared by all pods (Redis).
+
+        Without it, one account, or a cross-site link opened in a signed-in browser, could
+        send made-up {id} URLs and use up the host count that every user of the app shares.
+
+        A download that starts counts, even if it fails: it took a slot of the host's count.
+        If the host limit refuses or Redis fails inside the block, nothing was downloaded,
+        so the user's slot is given back.
+        """
+        limit = self.get_service_config("CIMD_FETCHES_PER_USER_PER_MINUTE")
+        key = cimd.USER_COUNT_KEY.format(user=user_key)
+        member = self._take_slot(key, limit, f"{limit} per minute for one user")
+        try:
+            yield
+        except CimdError as error:
+            if error.kind in (cimd.LIMIT_HIT, cimd.REDIS_DOWN):
+                self._release_slot(key, member)
+            raise
+
+    def _count_host_download(self, host: str):
+        """At most N new downloads per app host per minute, shared by all pods (Redis)."""
+        limit = self.get_service_config("CIMD_FETCHES_PER_HOST_PER_MINUTE")
+        key = cimd.HOST_COUNT_KEY.format(host=host)
+        # Not released: each download counts for one window (a sliding minute).
+        self._take_slot(key, limit, f"{limit} per minute for {host}")
+
+    def _release_slot(self, key: str, member: str) -> None:
+        """Removes one entry that _take_slot added. If Redis is down, it expires on its own."""
+        try:
+            self._redis_client.zrem(key, member)
+        except RedisError:
+            pass
+
+    def _take_slot(self, key: str, limit: int, reason: str) -> str:
+        """Adds one entry to a Redis count of the last minute, if under `limit`.
+
+        A sorted set of timestamps, changed in one MULTI transaction, so all pods see one
+        count. Fails closed: if Redis is down, no download (plan pass 4: no in-memory
+        fallback). Returns the entry, so the caller can remove it again. Raises
+        CimdError(TRY_AGAIN_LATER) of kind LIMIT_HIT, or REDIS_DOWN when Redis fails.
+        """
+        now = time.time()
+        member = uuid.uuid4().hex
+        try:
+            pipe = self._redis_client.pipeline(transaction=True)
+            pipe.zremrangebyscore(key, "-inf", now - cimd.FETCH_WINDOW_SECONDS)
+            pipe.zadd(key, {member: now})
+            pipe.zcard(key)
+            pipe.expire(key, cimd.FETCH_WINDOW_SECONDS + 1)
+            count = pipe.execute()[2]
+        except RedisError as error:
+            raise CimdError(
+                cimd.TRY_AGAIN_LATER,
+                f"fetch limit: Redis unavailable ({error!r})",
+                kind=cimd.REDIS_DOWN,
+            )
+        if count > limit:
+            self._release_slot(key, member)
+            raise CimdError(cimd.TRY_AGAIN_LATER, f"fetch limit: {reason}", kind=cimd.LIMIT_HIT)
+        return member

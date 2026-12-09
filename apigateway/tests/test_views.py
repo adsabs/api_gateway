@@ -1,6 +1,7 @@
 from datetime import datetime
 from unittest import mock
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -8,10 +9,12 @@ from flask_login import current_user, login_user
 from marshmallow import ValidationError
 from werkzeug.exceptions import Unauthorized
 
-from apigateway import mcp_oauth, views
+from apigateway import extensions, mcp_oauth, views
+from apigateway.cimd import LIMIT_HIT, TRY_AGAIN_LATER, CimdError
 from apigateway.email_templates import EmailChangedNotification, VerificationEmail
-from apigateway.models import AnonymousUser, EmailChangeRequest, User
+from apigateway.models import AnonymousUser, EmailChangeRequest, OAuth2Client, User
 from apigateway.schemas import bootstrap_response
+from apigateway.tests.testhelper_cimd_documents import CLAUDE_CODE
 from apigateway.utils import ProxyView
 
 
@@ -187,6 +190,35 @@ class TestProxyView:
     def test_disallowed_headers(self, app, client, mock_session, mock_redis_service):
         response = client.get("/proxy")
         assert "test_disallowed_header" not in list(response.headers.keys())
+
+
+class TestOAuthReplyHeaders:
+    OAUTH_HEADERS = {
+        "Location": "https://app.example/cb",
+        "Cache-Control": "no-store",
+    }
+
+    def _client(self, make_app):
+        app = make_app()
+
+        def reply():
+            return extensions.oauth2_server.handle_response(
+                200, {}, {**self.OAUTH_HEADERS, "X-Other": "1"}
+            )
+
+        app.add_url_rule("/oauth/probe", "oauth_probe", reply)
+        app.add_url_rule("/probe", "probe", reply)
+        return app.test_client()
+
+    def test_oauth_path_keeps_oauth_headers(self, make_app):
+        response = self._client(make_app).get("/oauth/probe")
+        for name, value in self.OAUTH_HEADERS.items():
+            assert response.headers[name] == value
+        assert "X-Other" not in response.headers
+
+    def test_filter_unchanged_elsewhere(self, make_app):
+        response = self._client(make_app).get("/probe")
+        assert not set(self.OAUTH_HEADERS) & set(response.headers.keys())
 
 
 class TestCSRFView:
@@ -598,3 +630,111 @@ class TestVerifyEmailView:
             login_user(authenticated_user)
             with pytest.raises(ValueError, match="unknown verification token"):
                 verify_email_view.get("invalid_token")
+
+
+class TestAuthorizeView:
+    REDIRECT = "http://localhost:53122/callback"
+
+    # These tests send requests, so they run on an app of their own (conftest class_app).
+    # This `app` replaces the module's inside the class, also for test_db, cimd_service and
+    # the other fixtures that take `app`.
+    @pytest.fixture(scope="class")
+    def app(self, class_app):
+        return class_app
+
+    @pytest.fixture
+    def client(self, app, fake_downloads, fresh_session):
+        # Signed out, with no rows remembered from an earlier test (fresh_session)
+        return app.test_client()
+
+    def authorize(self, client, **params):
+        # A parameter set to None is left out of the request
+        query = {"client_id": CLAUDE_CODE, "redirect_uri": self.REDIRECT, "response_type": "code"}
+        query.update(params)
+        query = {name: value for name, value in query.items() if value is not None}
+        return client.get(mcp_oauth.AUTHORIZE_PATH, query_string=query)
+
+    def error_code(self, response):
+        location = urlsplit(response.headers["Location"])
+        assert (location.scheme, location.netloc) == ("http", "localhost:5000")
+        assert location.path == "/user/account/oauth-error"
+        query = parse_qs(location.query)
+        # Only the fixed code, never free text and never the app's redirect_uri
+        assert list(query) == ["error"]
+        return query["error"][0]
+
+    def test_signed_in_passes_phase_2_checks(self, client, fake_downloads, mock_regular_user):
+        response = self.authorize(client)
+
+        assert response.status_code == 501
+        assert response.headers["Cache-Control"] == "no-store"
+        assert fake_downloads.calls == [CLAUDE_CODE]
+        # The download counts against the signed-in user's own limit
+        assert fake_downloads.users == [mock_regular_user.get_id()]
+        stored = OAuth2Client.query.filter_by(client_id=CLAUDE_CODE).one()
+        assert stored.allowlist_key == "claude-code" and stored.user_id is None
+
+    @pytest.mark.parametrize("user", [None, "mock_anon_user"])
+    def test_signed_out_goes_to_login_without_download(
+        self, request, client, fake_downloads, user
+    ):
+        if user:
+            request.getfixturevalue(user)  # the website's anonymous bootstrap user
+
+        response = self.authorize(client, state="a&b=c", scope="mcp:read")
+
+        assert response.status_code == 302
+        assert response.headers["Cache-Control"] == "no-store"
+        location = urlsplit(response.headers["Location"])
+        assert (location.netloc, location.path) == ("localhost:5000", "/user/account/login")
+        next_path = parse_qs(location.query)["next"][0]
+        # Back to this same request on our own sign-in path, every parameter intact
+        assert next_path.startswith("/v1/oauth/authorize?")
+        assert parse_qs(urlsplit(next_path).query) == {
+            "client_id": [CLAUDE_CODE],
+            "redirect_uri": [self.REDIRECT],
+            "response_type": ["code"],
+            "state": ["a&b=c"],
+            "scope": ["mcp:read"],
+        }
+        # Card 2.5f: nothing is downloaded or stored for a user who is not signed in
+        assert fake_downloads.calls == []
+        assert OAuth2Client.query.count() == 0
+
+    @pytest.mark.parametrize(
+        "params, code",
+        [
+            # The URL rules are in test_cimd.py; here one per error code, and a missing one
+            ({"client_id": CLAUDE_CODE.replace("https:", "http:")}, "invalid_client_id"),
+            ({"client_id": None}, "invalid_client_id"),
+            ({"client_id": "https://claude.ai/oauth/other"}, "app_not_allowed"),
+            ({"redirect_uri": None}, "invalid_redirect_uri"),
+            # Given twice: which one counts would be unclear
+            ({"client_id": [CLAUDE_CODE, CLAUDE_CODE]}, "invalid_client_id"),
+            ({"redirect_uri": [REDIRECT, REDIRECT]}, "invalid_redirect_uri"),
+        ],
+    )
+    def test_bad_request_refused_before_login(self, client, fake_downloads, params, code):
+        # Signed out on purpose: a bad request fails first, without asking for a login
+        response = self.authorize(client, **params)
+
+        assert response.status_code == 302
+        assert self.error_code(response) == code
+        assert self.REDIRECT not in response.headers["Location"]
+        assert fake_downloads.calls == []
+
+    def test_off_answers_404(self, make_app):
+        # No issuer = MCP OAuth off (prod until the release): the route does not exist
+        client = make_app(MCP_OAUTH_ISSUER=None).test_client()
+
+        response = self.authorize(client)
+
+        assert response.status_code == 404
+
+    def test_download_failure(self, client, fake_downloads, mock_regular_user):
+        fake_downloads.fail = CimdError(TRY_AGAIN_LATER, "fetch limit: test", kind=LIMIT_HIT)
+
+        response = self.authorize(client)
+
+        assert self.error_code(response) == "try_again_later"
+        assert OAuth2Client.query.count() == 0
