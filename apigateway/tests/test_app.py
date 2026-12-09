@@ -2,6 +2,7 @@ import pytest
 from flask import jsonify, request
 from werkzeug.test import Client
 
+from apigateway import extensions
 from apigateway.app import create_wsgi_application
 from apigateway.mcp_oauth import AUTHORIZATION_SERVER_METADATA_PATH
 
@@ -188,3 +189,17 @@ class TestCors:
 
         # Assert
         assert "Access-Control-Allow-Origin" not in response.headers
+
+
+class TestSharedRedisService:
+    @pytest.mark.parametrize("issuer", ["http://localhost:5000/v1", None])
+    def test_cimd_client_does_not_replace_shared_redis(self, make_app, issuer):
+        # Arrange
+        # MCP OAuth's own Redis client (short timeout) must not take the shared name
+
+        # Act
+        app = make_app(MCP_OAUTH_ISSUER=issuer)
+
+        # Assert
+        assert app.redis_service is extensions.redis_service
+        assert app.extensions["redis_service"] is extensions.redis_service

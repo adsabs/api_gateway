@@ -1,18 +1,56 @@
 """MCP OAuth: the gateway as the sign-in server for the SciX MCP server. Grows phase by phase."""
 
-from urllib.parse import urlsplit
+from functools import wraps
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from authlib.oauth2.rfc9207 import IssuerParameter
-from flask import current_app, request
+from flask import abort, current_app, request
 from flask.sessions import SecureCookieSessionInterface
+
+from apigateway.cimd import LOOPBACK_HOSTS
 
 # The gateway is mounted at /v1 (wsgi.py), so every issuer ends in /v1. RFC 8414 §3.1 puts
 # the well-known part before the issuer path. wsgi.py sends this one path to the app.
 ISSUER_PATH = "/v1"
 AUTHORIZATION_SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server" + ISSUER_PATH
+# Every OAuth endpoint lives under this prefix (authorize now; token and revoke in phase 3).
+OAUTH_PATH_PREFIX = "/oauth/"
+# The sign-in endpoint, under the issuer (https://scixplorer.org/v1/oauth/authorize).
+AUTHORIZE_PATH = OAUTH_PATH_PREFIX + "authorize"
+# Reply headers the OAuth endpoints need and the proxy service's header filter must keep.
+# Phase 2 keeps Location (the /authorize redirects) and Cache-Control (no-store).
+OAUTH_REPLY_HEADERS = ("Location", "Cache-Control")
 
-# Hosts where plain http is fine: a gateway on the developer's own machine.
-LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+
+def oauth_reply_headers(path: str) -> tuple:
+    """The extra reply headers kept for a gateway path: the OAuth set under /oauth/, else none.
+
+    One rule for every OAuth endpoint, so a new view cannot forget it.
+    """
+    if path.startswith(OAUTH_PATH_PREFIX):
+        return OAUTH_REPLY_HEADERS
+    return ()
+
+
+def mcp_oauth_enabled(config=None) -> bool:
+    """The one switch for every MCP OAuth phase: no issuer means MCP OAuth is off.
+
+    Reads the current app's config, or `config` where no app context exists (init_app).
+    """
+    config = current_app.config if config is None else config
+    return bool(config.get("MCP_OAUTH_ISSUER"))
+
+
+def require_mcp_oauth(view):
+    """Answers 404 while MCP OAuth is off, as if the route did not exist."""
+
+    @wraps(view)
+    def decorated(*args, **kwargs):
+        if not mcp_oauth_enabled():
+            abort(404)
+        return view(*args, **kwargs)
+
+    return decorated
 
 
 def check_config(config) -> None:
@@ -56,7 +94,8 @@ def _is_valid_issuer(issuer) -> bool:
         return False
     if parts.scheme not in ("https", "http") or not parts.hostname:
         return False
-    if parts.scheme == "http" and parts.hostname not in LOCAL_HOSTS:
+    # Plain http only for a gateway on the developer's own machine
+    if parts.scheme == "http" and parts.hostname not in LOOPBACK_HOSTS:
         return False
     default_port = 443 if parts.scheme == "https" else 80
     port_part = f":{port}" if port not in (None, default_port) else ""
@@ -87,7 +126,7 @@ def authorization_server_metadata() -> dict:
     issuer = current_app.config["MCP_OAUTH_ISSUER"]
     return {
         "issuer": issuer,
-        "authorization_endpoint": f"{issuer}/oauth/authorize",
+        "authorization_endpoint": f"{issuer}{AUTHORIZE_PATH}",
         "token_endpoint": f"{issuer}/oauth/token",
         "revocation_endpoint": f"{issuer}/oauth/revoke",
         # Public apps (no client secret), PKCE with SHA-256 only, CIMD instead of registration.
@@ -100,3 +139,32 @@ def authorization_server_metadata() -> dict:
         "authorization_response_iss_parameter_supported": True,
         "scopes_supported": current_app.config["MCP_OAUTH_SCOPES_SUPPORTED"],
     }
+
+
+def website_url(path: str, query: dict) -> str:
+    """A page on the issuer's own host (the scixplorer.org website), e.g. login or error.
+
+    Built from the issuer, so /authorize can only send the browser to our own site.
+    """
+    issuer = urlsplit(current_app.config["MCP_OAUTH_ISSUER"])
+    return urlunsplit((issuer.scheme, issuer.netloc, path, urlencode(query), ""))
+
+
+def login_url() -> str:
+    """The website login, which returns to this same /authorize request (card 2.5a-b).
+
+    The website's login accepts only a relative path in "next". We build that path from the
+    issuer's path and our own endpoint, never from the request, so it always points to our
+    sign-in endpoint. Only the request's parameters are copied, re-encoded.
+    """
+    issuer_path = urlsplit(current_app.config["MCP_OAUTH_ISSUER"]).path
+    query = urlencode(list(request.args.items(multi=True)))
+    return website_url(
+        current_app.config["MCP_OAUTH_LOGIN_PATH"],
+        {"next": f"{issuer_path}{AUTHORIZE_PATH}?{query}"},
+    )
+
+
+def error_page_url(code: str) -> str:
+    """The website's sign-in error page with one fixed code, never free text (card 2.4e)."""
+    return website_url(current_app.config["MCP_OAUTH_ERROR_PAGE_PATH"], {"error": code})

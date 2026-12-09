@@ -20,6 +20,10 @@ dependencies = [
     'adsmutils@git+https://github.com/adsabs/ADSMicroserviceUtils.git@v1.3.0',
     # MCP OAuth needs authlib 1.9 (PKCE, token exchange, revocation fixes). Needs Python >= 3.10.
     'authlib==1.9.10',
+    # MCP OAuth: the CA bundle requests checks app certificates against in the CIMD download
+    # (apigateway/cimd.py). A minimum, not a pin, so CA removals still arrive; 2024.7.4
+    # drops GLOBALTRUST.
+    'certifi>=2024.7.4',
     'alembic==1.12.0',
     'flask-limiter==3.5.1',
     'flask-marshmallow==0.14.0',

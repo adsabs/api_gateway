@@ -8,7 +8,15 @@ from urllib.parse import unquote
 
 import requests
 from authlib.integrations.flask_oauth2 import current_token
-from flask import current_app, render_template, request, session
+from flask import (
+    current_app,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+)
 from flask.sessions import SecureCookieSessionInterface
 from flask_login import current_user, login_required, login_user, logout_user
 from flask_restful import Resource, abort
@@ -18,7 +26,14 @@ from werkzeug.security import gen_salt
 
 from apigateway import email_templates as templates
 from apigateway import exceptions, extensions, schemas
-from apigateway.mcp_oauth import authorization_server_metadata
+from apigateway.cimd import INVALID_CLIENT_ID, INVALID_REDIRECT_URI
+from apigateway.exceptions import CimdError
+from apigateway.mcp_oauth import (
+    authorization_server_metadata,
+    error_page_url,
+    login_url,
+    require_mcp_oauth,
+)
 from apigateway.models import (
     EmailChangeRequest,
     OAuth2Client,
@@ -197,15 +212,63 @@ class AuthorizationServerMetadataView(Resource):
     CORS for this path is set in app.py (register_extensions): any origin may read it.
     """
 
+    # No issuer means MCP OAuth is off in this env: 404, as if the route did not exist
+    decorators = [require_mcp_oauth]
+
     def get(self):
-        # No issuer means MCP OAuth is off in this env: answer as if the route did not exist
-        if not current_app.config.get("MCP_OAUTH_ISSUER"):
-            abort(404)
-        # Only at the site root (RFC 8414 §3.1). Under the /v1 mount (script_root "/v1")
-        # the same route would also answer /v1/.well-known/..., a URL no app should use.
+        # Only at the site root (RFC 8414 §3.1). Under the /v1 mount (script_root "/v1") the
+        # same route would also answer /v1/.well-known/..., a URL no app should use.
         if request.script_root:
             abort(404)
         return authorization_server_metadata(), 200
+
+
+class AuthorizeView(Resource):
+    """MCP OAuth: the sign-in start, /oauth/authorize (phase 2 part, plan steps 8 to 14).
+
+    In order: check the app's client_id URL; send a signed-out user to the website login;
+    make sure the app's shared row holds a fresh, checked document copy; check redirect_uri
+    against it. Any refusal goes to the website's error page with a fixed code,
+    never to redirect_uri, which is not trusted yet. Consent and the code come in phase 3.
+    """
+
+    # 404 while MCP OAuth is off
+    decorators = [require_mcp_oauth]
+
+    def get(self):
+        try:
+            client_id = self._single("client_id", INVALID_CLIENT_ID)
+            entry = extensions.client_metadata_service.check_client_id(client_id)
+            # Refused before the login, so a bad request never asks anyone to sign in
+            redirect_uri = self._single("redirect_uri", INVALID_REDIRECT_URI)
+            # The anonymous bootstrap user (every website visitor) is not signed in.
+            # Nothing is downloaded before this point (card 2.5f).
+            if not current_user.is_authenticated or current_user.is_anonymous_bootstrap_user:
+                return self._reply(redirect(login_url(), code=302))
+            # Also checks redirect_uri against the document, before a new copy is stored.
+            # A download counts against this user's own limit (get_id is fs_uniquifier).
+            extensions.client_metadata_service.client_for_authorize(
+                client_id, entry, redirect_uri, user_key=current_user.get_id()
+            )
+        except CimdError as error:
+            current_app.logger.info("MCP OAuth sign-in refused: %s (%s)", error.code, error.reason)
+            return self._reply(redirect(error_page_url(error.code), code=302))
+        # Phase 3 continues here: the remaining request checks, then the consent page.
+        message = {"message": "Sign-in checks passed; consent is not built yet"}
+        return self._reply(make_response(jsonify(message), 501))
+
+    def _single(self, name: str, code: str) -> str:
+        """The one value of a query parameter; missing or repeated is refused with `code`."""
+        values = request.args.getlist(name)
+        if len(values) != 1 or not values[0]:
+            raise CimdError(code, f"{name} must be given exactly once")
+        return values[0]
+
+    def _reply(self, response):
+        # Sign-in replies carry the user's request and must never be cached. The proxy
+        # service's header filter keeps it, and Location, on /oauth/ paths (mcp_oauth).
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 class OAuthProtectedView(Resource):

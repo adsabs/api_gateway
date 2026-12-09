@@ -1,17 +1,30 @@
+import logging
+import os
+import time
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
 from flask import g
+from sqlalchemy import text
 
+from apigateway import extensions
 from apigateway.app import create_app
+from apigateway.cimd import FetchedDocument
 from apigateway.models import base_model
+from apigateway.tests.testhelper_cimd_documents import real_document
 
 
-@pytest.fixture(scope="module", autouse=True)
-def app(request):
+@contextmanager
+def running_test_app(name: str):
+    """The test app, inside its app context. Shared by the module and the class app fixtures."""
     app = create_app(
         **{
-            "SQLALCHEMY_DATABASE_URI": "sqlite:///:memory:",
+            # GATEWAY_TEST_DATABASE_URI runs the module tests on Postgres (the MCP OAuth
+            # row tests use it: SQLite does not behave like prod for upserts and indexes)
+            "SQLALCHEMY_DATABASE_URI": os.environ.get(
+                "GATEWAY_TEST_DATABASE_URI", "sqlite:///:memory:"
+            ),
             "SQLALCHEMY_ECHO": False,
             "TESTING": True,
             "DEBUG": True,
@@ -25,10 +38,29 @@ def app(request):
             # MCP OAuth on, as in local dev (config.py leaves it off by default)
             "MCP_OAUTH_ISSUER": "http://localhost:5000/v1",
         },
-        name=request.node.name,
+        name=name,
     )
 
     with app.app_context():
+        if app.db.engine.dialect.name == "postgresql":
+            # The user table's email is CIText; a new Postgres database lacks the extension
+            with app.db.engine.begin() as connection:
+                connection.execute(text("CREATE EXTENSION IF NOT EXISTS citext"))
+        yield app
+
+
+@pytest.fixture(scope="module", autouse=True)
+def app(request):
+    with running_test_app(request.node.name) as app:
+        yield app
+
+
+@pytest.fixture(scope="class")
+def class_app(request):
+    # An app for one test class. A class that sends requests uses it as its `app`: Flask
+    # refuses add_url_rule on an app that has handled a request, and TestProxyView adds a
+    # route to the module app, so requests sent there first would break that class.
+    with running_test_app(request.node.name) as app:
         yield app
 
 
@@ -205,3 +237,69 @@ def mock_simple_token():
     mock_token.refresh_token = "refresh_token"
     mock_token.scope = "user api"
     return mock_token
+
+
+@pytest.fixture()
+def cimd_service(app):
+    # The CIMD service bound to this module's app. Other tests build apps of their own
+    # (make_app), and each one re-binds the shared service, e.g. to an app with MCP OAuth off.
+    extensions.client_metadata_service.init_app(app)
+    return extensions.client_metadata_service
+
+
+@pytest.fixture()
+def fake_downloads(cimd_service, monkeypatch):
+    # Replaces the download: returns the real stored document for each app URL, or raises
+    # what the test puts in `fail`. Records each URL asked for.
+    class FakeDownloads:
+        calls = []
+        users = []
+        fail = None
+        documents = {}
+
+        @classmethod
+        def fetch(cls, client_id, host, user_key):
+            cls.calls.append(client_id)
+            cls.users.append(user_key)
+            if cls.fail is not None:
+                raise cls.fail
+            document = cls.documents.get(client_id) or real_document(client_id)
+            return FetchedDocument(document=document, fetched_at=int(time.time()))
+
+    monkeypatch.setattr(cimd_service, "fetch_document", FakeDownloads.fetch)
+    return FakeDownloads
+
+
+@pytest.fixture()
+def fresh_session():
+    """Before and after the test: no rows remembered by the session, and nobody signed in.
+
+    The module's app context stays open, so its database session and Flask-Login's user
+    (kept in g) live on between tests. Each test gets new tables (test_db), so a remembered
+    row id would come back for a new row; on Postgres the open read transaction would also
+    make the next DROP TABLE wait forever.
+    """
+    extensions.db.session.remove()
+    g.pop("_login_user", None)
+    yield extensions.db.session
+    extensions.db.session.remove()
+    g.pop("_login_user", None)
+
+
+@pytest.fixture()
+def listen(caplog):
+    """Makes caplog record what a service writes to the app's log; returns the service.
+
+    The app's logger does not pass records up to the root logger (adsmutils sets
+    propagate = False), so caplog listens on the service's logger directly.
+    """
+    loggers = []
+
+    def _listen(service):
+        loggers.append(logging.getLogger(service._logger.name))
+        loggers[-1].addHandler(caplog.handler)
+        return service
+
+    yield _listen
+    for service_logger in loggers:
+        service_logger.removeHandler(caplog.handler)

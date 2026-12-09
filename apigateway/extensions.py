@@ -11,6 +11,7 @@ from apigateway.models import base_model
 from apigateway.services import (
     AuthService,
     CacheService,
+    ClientMetadataService,
     KafkaProducerService,
     LimiterService,
     ProxyService,
@@ -44,3 +45,5 @@ limiter_service = LimiterService()
 cache_service = CacheService()
 kakfa_producer_service = KafkaProducerService()
 storage_service = StorageService()
+# MCP OAuth: checks an app's client_id URL and downloads its metadata document (CIMD)
+client_metadata_service = ClientMetadataService()
