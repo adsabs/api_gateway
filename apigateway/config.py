@@ -66,12 +66,34 @@ OAUTH2_CLIENT_SECRET_SALT_LEN = 40
 GOOGLE_RECAPTCHA_ENDPOINT = "https://www.google.com/recaptcha/api/siteverify"
 GOOGLE_RECAPTCHA_PRIVATE_KEY = "MY_PRIVATE_KEY"
 
+# MCP OAuth: the gateway signs apps in to the SciX MCP server.
+# Resource and scopes default to local dev values (scix-mcp on :8000); the issuer defaults
+# to off. Dev, QA and prod set these as env vars in BeeHive (same name overrides the value here).
+# Issuer: the gateway's OAuth identity. Apps compare it character by character.
+# It is also the on/off switch: unset means MCP OAuth is off (metadata returns 404),
+# so an env that does not set it (prod until the release) stays as it is today.
+# Local: http://localhost:5000/v1 (docker-compose.yaml), Dev: https://dev.scixplorer.org/v1,
+# QA: https://qa.scixplorer.org/v1, Prod: https://scixplorer.org/v1
+# Must equal scix-mcp's SCIX_OAUTH_ISSUER (src/config.ts).
+MCP_OAUTH_ISSUER = None
+# Resource: the MCP server URL that MCP tokens are for. Prod: https://mcp.scixplorer.org/mcp
+# Must equal scix-mcp's SCIX_MCP_RESOURCE (src/config.ts).
+MCP_OAUTH_RESOURCE = "http://localhost:8000/mcp"
+# Scopes we publish in metadata. mcp:write also covers sharing, transfer and library delete.
+# Must equal scix-mcp's SCIX_OAUTH_SCOPES_SUPPORTED (src/oauth.ts).
+MCP_OAUTH_SCOPES_SUPPORTED = ["mcp:read", "mcp:write"]
+
 # Session
 PERMANENT_SESSION_LIFETIME = 3600 * 24 * 365.25  # 1 year in seconds
 SESSION_REFRESH_EACH_REQUEST = True
 ANONYMOUS_BOOTSTRAP_USER_EMAIL = "anonymous@ads"
 BOOTSTRAP_CLIENT_NAME = "BB client"
 SESSION_COOKIE_PATH = "/v1"
+
+# CSRF: on https, Flask-WTF also demands a same-host Referer. ProxyFix (app.py) makes the
+# gateway see https, which would start that check and break posts from other hosts or
+# with no Referer. False keeps CSRF exactly as before ProxyFix (token check only).
+WTF_CSRF_SSL_STRICT = False
 
 # Proxy service
 PROXY_SERVICE_RESOURCE_ENDPOINT = "/resources"

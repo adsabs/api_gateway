@@ -1,17 +1,15 @@
-from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from werkzeug.serving import run_simple
-from werkzeug.wrappers import Response
 from opentelemetry.instrumentation.flask import FlaskInstrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 
-from apigateway.app import create_app
+from apigateway.app import create_app, create_wsgi_application
 
 app = create_app()
 FlaskInstrumentor.instrument_app(app)
 
 SQLAlchemyInstrumentor().instrument(engine=app.db.engine)
 
-application = DispatcherMiddleware(Response("Not Found", status=404), {"/v1": app})
+application = create_wsgi_application(app)
 
 if __name__ == "__main__":
 

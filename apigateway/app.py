@@ -7,8 +7,11 @@ from authlib.integrations.sqla_oauth2 import (
 from flask import Flask, abort, jsonify, request, session, current_app
 from flask_restful import Api
 from marshmallow import ValidationError as MarshmallowValidationError
+from werkzeug.middleware.dispatcher import DispatcherMiddleware
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.wrappers import Response
 
-from apigateway import exceptions, extensions, views
+from apigateway import exceptions, extensions, mcp_oauth, views
 from apigateway.models import OAuth2Client, OAuth2Token, User
 
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
@@ -37,6 +40,21 @@ def register_extensions(app: Flask):
 
     extensions.cors.init_app(
         app,
+        resources={
+            # MCP OAuth metadata: public, read by apps on any site, so any origin, any
+            # request header (browser apps send MCP-Protocol-Version) and no cookies.
+            # Set here, not on the view: the proxy service's after_request hook removes
+            # headers set before it. CORS adds its headers after that hook only because
+            # it is set up first (Flask runs after_request hooks newest first).
+            # All other paths keep the settings below.
+            mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH: {
+                "origins": "*",
+                "send_wildcard": True,
+                "allow_headers": "*",
+                "supports_credentials": False,
+            },
+            r"/*": {},
+        },
         origins=app.config.get("CORS_DOMAINS"),
         allow_headers=app.config.get("CORS_HEADERS"),
         methods=app.config.get("CORS_METHODS"),
@@ -210,6 +228,10 @@ def register_views(flask_api: Api):
     flask_api.add_resource(views.LimiterManagementView, "/admin/limit")
     flask_api.add_resource(views.UserFeedbackView, "/feedback")
     flask_api.add_resource(views.Resources, "/resources")
+    # MCP OAuth metadata. Outside the /v1 mount in prod: wsgi.py sends this one path here.
+    flask_api.add_resource(
+        views.AuthorizationServerMetadataView, mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH
+    )
 
 
 def create_app(**config):
@@ -225,6 +247,11 @@ def create_app(**config):
         template_folder="templates",
         local_config=config,
     )
+
+    # MCP OAuth: stop now on a bad issuer or scopes value, not later in every app's sign-in
+    mcp_oauth.check_config(app.config)
+    # MCP OAuth: the metadata reply never sets or deletes the session cookie (see the class)
+    app.session_interface = mcp_oauth.NoMetadataSessionInterface()
 
     # old baggage... Consul used to store keys in hexadecimal form
     # so the production/staging databases both convert that into raw bytes
@@ -277,4 +304,24 @@ def create_app(**config):
 
     extensions.proxy_service.register_services()
 
+    # Behind the ingress the gateway sees plain http (TLS ends at the AWS load balancer),
+    # and authlib refuses OAuth requests on http. Trust X-Forwarded-Proto from the one proxy
+    # in front of us (ingress-nginx). x_for=0 keeps request.remote_addr as it is today, so
+    # IP-based rate limits do not change. Host, port and prefix are not rewritten either.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=0, x_port=0, x_prefix=0)
+
     return app
+
+
+def create_wsgi_application(app: Flask):
+    """What gunicorn serves (wsgi.py): the app under /v1, as before, plus one root path."""
+    v1_application = DispatcherMiddleware(Response("Not Found", status=404), {"/v1": app})
+
+    def application(environ, start_response):
+        # MCP OAuth (RFC 8414): the metadata URL starts at the site root, outside /v1.
+        # Only this exact path reaches the app unmounted; everything else is as before.
+        if environ.get("PATH_INFO") == mcp_oauth.AUTHORIZATION_SERVER_METADATA_PATH:
+            return app(environ, start_response)
+        return v1_application(environ, start_response)
+
+    return application

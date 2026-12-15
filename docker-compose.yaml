@@ -6,6 +6,8 @@ services:
     environment:
       OTEL_SERVICE_NAME: api-gateway
       ENABLE_OTEL: 'EXPORTER'
+      # MCP OAuth on for local dev; must equal the local scix-mcp's SCIX_OAUTH_ISSUER
+      MCP_OAUTH_ISSUER: 'http://localhost:5000/v1'
     volumes:
       - ./apigateway:/app/apigateway
       - ./scripts:/app/scripts
