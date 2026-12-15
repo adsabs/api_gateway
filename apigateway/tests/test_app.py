@@ -75,7 +75,7 @@ class TestCsrfBehindProxy:
 
     @pytest.mark.parametrize(
         "referer",
-        [None, "https://ui.adsabs.harvard.edu/"],
+        [None, "https://scixplorer.org/"],
         ids=["no-referer", "other-host-referer"],
     )
     def test_https_post_needs_no_same_host_referer(self, client, referer):
