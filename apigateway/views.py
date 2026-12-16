@@ -350,14 +350,17 @@ class ConsentView(McpOAuthResource):
         expired = self._reply(redirect(error_page_url(CONSENT_EXPIRED), code=302))
         if row is None:
             return expired
+        # A wrong CSRF token or decision: the website's error page, not JSON, because the
+        # browser shows this reply. The request is not used up, so the right post still works.
+        invalid = self._reply(redirect(error_page_url(INVALID_REQUEST), code=302))
         # Bytes, because compare_digest refuses text with non-ASCII characters
         if not secrets.compare_digest(
             request.form.get("csrf_token", "").encode(), row.csrf_token.encode()
         ):
-            return self._reply(make_response({"error": "invalid_csrf_token"}, 403))
+            return invalid
         decision = request.form.get("decision")
         if decision not in ("allow", "deny"):
-            return self._reply(make_response({"error": "invalid_decision"}, 400))
+            return invalid
         # An app taken off the allowlist since the page loaded: the website's error page.
         # authlib would answer the browser with JSON (card 3.5a wants the page).
         if extensions.client_metadata_service.allowlist.match(row.params["client_id"]) is None:

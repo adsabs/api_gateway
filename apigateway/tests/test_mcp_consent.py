@@ -272,8 +272,8 @@ class TestAllowAndDeny(McpFlowTests):
         response = self.post(client, request_id, **form)
 
         # Assert
-        assert response.status_code == 403
-        assert body(response) == {"error": "invalid_csrf_token"}
+        # The browser shows this reply, so it is the website's error page, not JSON
+        assert_error_page(response, "invalid_request")
         # Not used up: the right token still works
         assert decide(client, request_id).status_code == 302
         assert OAuth2Code.query.count() == 1
@@ -289,7 +289,7 @@ class TestAllowAndDeny(McpFlowTests):
         response = self.post(client, request_id, **form)
 
         # Assert
-        assert response.status_code == 400
+        assert_error_page(response, "invalid_request")
         assert McpConsentRequest.query.count() == 1
 
     def test_app_taken_off_the_allowlist_after_the_page_gets_no_code(
