@@ -1,25 +1,41 @@
 """MCP OAuth: the gateway as the sign-in server for the SciX MCP server. Grows phase by phase."""
 
+import hashlib
+import secrets
+import string
 from functools import wraps
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
+from authlib.oauth2.rfc6749 import InvalidRequestError, InvalidScopeError
+from authlib.oauth2.rfc7636 import CodeChallenge
 from authlib.oauth2.rfc9207 import IssuerParameter
 from flask import abort, current_app, request
 from flask.sessions import SecureCookieSessionInterface
 
 from apigateway.cimd import LOOPBACK_HOSTS
+from apigateway.exceptions import InvalidTargetError
 
 # The gateway is mounted at /v1 (wsgi.py), so every issuer ends in /v1. RFC 8414 §3.1 puts
 # the well-known part before the issuer path. wsgi.py sends this one path to the app.
 ISSUER_PATH = "/v1"
 AUTHORIZATION_SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server" + ISSUER_PATH
-# Every OAuth endpoint lives under this prefix (authorize now; token and revoke in phase 3).
+# Every OAuth endpoint lives under this prefix.
 OAUTH_PATH_PREFIX = "/oauth/"
 # The sign-in endpoint, under the issuer (https://scixplorer.org/v1/oauth/authorize).
 AUTHORIZE_PATH = OAUTH_PATH_PREFIX + "authorize"
+# The consent request (details and the Allow/Deny post), the token and revoke endpoints.
+# The metadata document builds its token and revoke URLs from these.
+CONSENT_PATH = OAUTH_PATH_PREFIX + "consent/<string:request_id>"
+TOKEN_PATH = OAUTH_PATH_PREFIX + "token"
+REVOKE_PATH = OAUTH_PATH_PREFIX + "revoke"
 # Reply headers the OAuth endpoints need and the proxy service's header filter must keep.
-# Phase 2 keeps Location (the /authorize redirects) and Cache-Control (no-store).
-OAUTH_REPLY_HEADERS = ("Location", "Cache-Control")
+# Location (redirects), Cache-Control and Pragma (token replies, RFC 6749 §5.1).
+OAUTH_REPLY_HEADERS = ("Location", "Cache-Control", "Pragma")
+# Lifetimes in seconds: the consent request and the one-time code 10 minutes (cards 3.4e,
+# 3.6b), an access token 1 hour, a token chain 30 days from consent (card 3.7c).
+REQUEST_SECONDS = CODE_SECONDS = 600
+ACCESS_TOKEN_SECONDS = 3600
+CHAIN_SECONDS = 30 * 24 * 3600
 
 
 def oauth_reply_headers(path: str) -> tuple:
@@ -30,6 +46,23 @@ def oauth_reply_headers(path: str) -> tuple:
     if path.startswith(OAUTH_PATH_PREFIX):
         return OAUTH_REPLY_HEADERS
     return ()
+
+
+def hash_secret(value: str) -> str:
+    """SHA-256 of a token or code. Only this is stored, so a database leak gives no token.
+
+    Plain SHA-256 is enough: the values are 40+ random characters, not passwords.
+    """
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def new_token(**_kwargs) -> str:
+    """A new MCP access or refresh token: scixmcp_ and 40 random letters and digits (card 3.1c).
+
+    The prefix lets scix-mcp and leak scanners tell MCP tokens from personal tokens.
+    """
+    alphabet = string.ascii_letters + string.digits
+    return "scixmcp_" + "".join(secrets.choice(alphabet) for _ in range(40))
 
 
 def mcp_oauth_enabled(config=None) -> bool:
@@ -121,14 +154,52 @@ class GatewayIssuerParameter(IssuerParameter):
         return current_app.config["MCP_OAUTH_ISSUER"]
 
 
+class McpCodeChallenge(CodeChallenge):
+    """PKCE as MCP apps must use it, and the `resource` and scope checks (cards 3.3a-c).
+
+    authlib lets a request without code_challenge pass and takes "plain" when no method is
+    sent, so S256 must be named. authlib has no RFC 8707 `resource` check; it sits in the
+    same hook, so a request with several faults always gets the same error.
+    """
+
+    def validate_code_challenge(self, grant, redirect_uri):
+        if grant.request.payload.data.get("code_challenge_method") != "S256":
+            raise InvalidRequestError("'code_challenge_method' must be S256")
+        # With the method named, authlib refuses a missing or malformed code_challenge
+        super().validate_code_challenge(grant, redirect_uri)
+        # Given once and equal to our MCP server's URL
+        if grant.request.payload.datalist.get("resource") != [
+            current_app.config["MCP_OAUTH_RESOURCE"]
+        ]:
+            raise InvalidTargetError()
+        # authlib has dropped unknown scopes (card 3.3c) but keeps repeats; each scope once,
+        # so the consent page and the token list it once (final review, 2026-12-09)
+        grant.request.scope = known_scope(
+            grant.request.scope, current_app.config["MCP_OAUTH_SCOPES_SUPPORTED"]
+        )
+        # With none left, the token could do nothing, so the app is told now, not after an
+        # empty consent page (user, 2026-12-09).
+        if not grant.request.scope:
+            raise InvalidScopeError()
+
+
+def known_scope(requested, allowed) -> str:
+    """The requested scopes that are in `allowed`, each once, in the app's order.
+
+    /authorize and refresh both use it, so they drop the same scopes the same way.
+    """
+    allowed = set(allowed)
+    return " ".join(dict.fromkeys(s for s in (requested or "").split() if s in allowed))
+
+
 def authorization_server_metadata() -> dict:
-    """The gateway's sign-in settings for apps (RFC 8414 §2). Endpoints are built in phase 3."""
+    """The gateway's sign-in settings for apps (RFC 8414 §2)."""
     issuer = current_app.config["MCP_OAUTH_ISSUER"]
     return {
         "issuer": issuer,
         "authorization_endpoint": f"{issuer}{AUTHORIZE_PATH}",
-        "token_endpoint": f"{issuer}/oauth/token",
-        "revocation_endpoint": f"{issuer}/oauth/revoke",
+        "token_endpoint": f"{issuer}{TOKEN_PATH}",
+        "revocation_endpoint": f"{issuer}{REVOKE_PATH}",
         # Public apps (no client secret), PKCE with SHA-256 only, CIMD instead of registration.
         "revocation_endpoint_auth_methods_supported": ["none"],
         "token_endpoint_auth_methods_supported": ["none"],

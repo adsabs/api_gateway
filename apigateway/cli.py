@@ -7,7 +7,14 @@ from flask.cli import FlaskGroup
 from sqlalchemy import and_
 
 from apigateway.app import create_app
-from apigateway.models import OAuth2Client, OAuth2Token, User
+from apigateway.mcp_oauth import CODE_SECONDS
+from apigateway.models import (
+    McpConsentRequest,
+    OAuth2Client,
+    OAuth2Code,
+    OAuth2Token,
+    User,
+)
 
 
 @click.group(cls=FlaskGroup, create_app=create_app)
@@ -87,6 +94,9 @@ def cleanup_tokens():
                 .filter(
                     OAuth2Token.expires_in != None,  # noqa
                     (OAuth2Token.issued_at + OAuth2Token.expires_in) < time.time(),
+                    # Not MCP rows: their client is shared by all users of the app, and
+                    # their refresh token outlives the access token (removed below)
+                    OAuth2Token.grant_id.is_(None),
                 )
                 .limit(1000)
                 .yield_per(100)
@@ -115,6 +125,27 @@ def cleanup_tokens():
 
         current_app.logger.info(
             "Deleted total of {0} expired oauth2tokens/oauth2clients".format(total)
+        )
+
+        # MCP OAuth (card 3.10): a chain's rows, replaced refresh tokens included, stay
+        # until its 30-day end, so a reuse can still end the chain; then all go. Expired
+        # codes and consent requests go too. Grant rows stay (card 3.10b).
+        now = int(time.time())
+        session = current_app.db.session
+        mcp_deleted = [
+            session.query(OAuth2Token)
+            .filter(OAuth2Token.grant_id.isnot(None), OAuth2Token.chain_ends_at <= now)
+            .delete(synchronize_session=False),
+            session.query(OAuth2Code)
+            .filter(OAuth2Code.auth_time < now - CODE_SECONDS)
+            .delete(synchronize_session=False),
+            session.query(McpConsentRequest)
+            .filter(McpConsentRequest.expires_at <= now)
+            .delete(synchronize_session=False),
+        ]
+        session.commit()
+        current_app.logger.info(
+            "Deleted MCP OAuth rows: %d tokens, %d codes, %d consent requests", *mcp_deleted
         )
 
 

@@ -89,45 +89,54 @@ MCP_OAUTH_SCOPES_SUPPORTED = ["mcp:read", "mcp:write"]
 # Claude web, GitHub Copilot CLI, Zed and Google Antigravity were added on 2026-12-07
 # (user), after their documents passed our checks; VS Code Insiders is off at launch. To add
 # a QA-only entry, set the whole list as a JSON env var.
+# "name" is our name for the app, which the consent page shows (phase 3).
 MCP_OAUTH_ALLOWLIST = [
     {
         "key": "claude-code",
+        "name": "Claude Code",
         "host": "claude.ai",
         "paths": ["/oauth/claude-code-client-metadata"],
     },
     {
         "key": "claude",
+        "name": "Claude",
         "host": "claude.ai",
         "paths": ["/oauth/mcp-oauth-client-metadata"],
     },
     {
         "key": "codex",
+        "name": "Codex",
         "host": "chatgpt.com",
         "paths": ["/oauth/codex/client.json", "/oauth/codex/{id}/client.json"],
     },
     {
         "key": "chatgpt",
+        "name": "ChatGPT",
         "host": "chatgpt.com",
         "paths": ["/oauth/client.json", "/oauth/{id}/client.json"],
         "reserved_ids": ["codex"],
     },
     {
         "key": "vscode",
+        "name": "Visual Studio Code",
         "host": "vscode.dev",
         "paths": ["/oauth/client-metadata.json"],
     },
     {
         "key": "copilot-cli",
+        "name": "GitHub Copilot CLI",
         "host": "github.com",
         "paths": ["/copilot/cli/client-metadata.json"],
     },
     {
         "key": "zed",
+        "name": "Zed",
         "host": "zed.dev",
         "paths": ["/oauth/client-metadata.json"],
     },
     {
         "key": "antigravity",
+        "name": "Google Antigravity",
         "host": "antigravity.google",
         "paths": ["/oauth/client-metadata.json"],
     },
@@ -149,8 +158,11 @@ MCP_OAUTH_CIMD_FETCHES_PER_USER_PER_MINUTE = 3
 # The login page (nectar) returns to the relative path in its "next" parameter after login.
 MCP_OAUTH_LOGIN_PATH = "/user/account/login"
 # The sign-in error page (nectar, card 3.5) gets ?error=<fixed code> and nothing else.
-# Not built yet: the path is a placeholder until nectar names it.
+# Built in nectar src/pages/user/account/oauth-error.tsx (branch feature/mcp-oauth-phase3).
 MCP_OAUTH_ERROR_PAGE_PATH = "/user/account/oauth-error"
+# The consent page (nectar, card 3.4) gets ?request=<id> and reads the details from the
+# gateway. Built in nectar src/pages/user/account/oauth-consent.tsx (same branch).
+MCP_OAUTH_CONSENT_PATH = "/user/account/oauth-consent"
 
 # Session
 PERMANENT_SESSION_LIFETIME = 3600 * 24 * 365.25  # 1 year in seconds

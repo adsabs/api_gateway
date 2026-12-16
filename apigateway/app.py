@@ -1,9 +1,5 @@
 from adsmutils import ADSFlask
 from authlib.integrations.flask_oauth2 import current_token
-from authlib.integrations.sqla_oauth2 import (
-    create_query_client_func,
-    create_save_token_func,
-)
 from flask import Flask, abort, jsonify, request, session, current_app
 from flask_restful import Api
 from marshmallow import ValidationError as MarshmallowValidationError
@@ -12,7 +8,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.wrappers import Response
 
 from apigateway import exceptions, extensions, mcp_oauth, views
-from apigateway.models import OAuth2Client, OAuth2Token, User
+from apigateway.models import User
 
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
@@ -62,10 +58,12 @@ def register_extensions(app: Flask):
         intercept_exceptions=True,
     )
 
+    # MCP OAuth (phase 3): authlib only knows the MCP apps' shared rows, and stores its
+    # tokens hashed, with the client's row id (authlib's defaults do neither)
     extensions.oauth2_server.init_app(
         app,
-        query_client=create_query_client_func(extensions.db.session, OAuth2Client),
-        save_token=create_save_token_func(extensions.db.session, OAuth2Token),
+        query_client=extensions.client_metadata_service.query_client,
+        save_token=extensions.client_metadata_service.save_token,
     )
 
     extensions.login_manager.init_app(app)
@@ -239,6 +237,11 @@ def register_views(flask_api: Api):
     # checks the app's client_id URL, sends a signed-out user to the website login, gets a
     # checked copy of the app's document and checks redirect_uri against it.
     flask_api.add_resource(views.AuthorizeView, mcp_oauth.AUTHORIZE_PATH)
+    # MCP OAuth phase 3 (404 while the issuer is unset): the consent request (details for
+    # the website's page, Allow and Deny), and the token and revoke endpoints
+    flask_api.add_resource(views.ConsentView, mcp_oauth.CONSENT_PATH)
+    flask_api.add_resource(views.TokenView, mcp_oauth.TOKEN_PATH)
+    flask_api.add_resource(views.RevokeView, mcp_oauth.REVOKE_PATH)
 
 
 def create_app(**config):

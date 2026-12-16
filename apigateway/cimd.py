@@ -30,6 +30,10 @@ APP_NOT_ALLOWED = "app_not_allowed"  # an https URL that no allowlist entry matc
 TRY_AGAIN_LATER = "try_again_later"  # download failed, a fetch limit was hit or Redis down
 INVALID_CLIENT_METADATA = "invalid_client_metadata"  # the app's document breaks a rule
 INVALID_REDIRECT_URI = "invalid_redirect_uri"  # redirect_uri missing or not one listed
+# Phase 3: authlib refused the request before it knew the redirect_uri, so the app is not
+# told; and an Allow or Deny for a consent request that is unknown, used or expired
+INVALID_REQUEST = "invalid_request"
+CONSENT_EXPIRED = "consent_expired"
 
 # CimdError kinds: which log line a refusal gets (card 2.6f)
 LIMIT_HIT = "limit_hit"
@@ -71,11 +75,13 @@ REDIS_TIMEOUT_SECONDS = 1
 
 @dataclass(frozen=True)
 class AllowlistEntry:
-    """One app that may sign in: its key, exact host and path patterns."""
+    """One app that may sign in: its key, exact host, path patterns and our name for it."""
 
     key: str
     host: str
     paths: Tuple[str, ...]
+    # Shown on the consent page (plan Q7a: the app's own client_name proves nothing)
+    name: str
     reserved_ids: Tuple[str, ...] = ()
 
 
@@ -124,9 +130,9 @@ def parse_allowlist(raw) -> Tuple[AllowlistEntry, ...]:
     """Turns the MCP_OAUTH_ALLOWLIST setting into entries, or raises ValueError.
 
     Start-up calls this (ClientMetadataService.init_app). Only the shape is checked: each
-    entry needs a key, a host and a list of paths, and no key may be used twice. The list is
-    written in config.py and BeeHive sets none, so a typo inside a value only makes that
-    app's sign-in fail, which dev and QA show (simplified 2026-12-07, user).
+    entry needs a key, a host, a list of paths and a name (phase 3), and no key may be used
+    twice. The list is written in config.py and BeeHive sets none, so a typo inside a value
+    only makes that app's sign-in fail, which dev and QA show (simplified 2026-12-07, user).
     """
     try:
         entries = tuple(
@@ -134,13 +140,14 @@ def parse_allowlist(raw) -> Tuple[AllowlistEntry, ...]:
                 item["key"],
                 item["host"],
                 tuple(item["paths"]),
+                item["name"],
                 tuple(item.get("reserved_ids", ())),
             )
             for item in raw
         )
     except (TypeError, KeyError) as error:
         raise ValueError(
-            f"MCP_OAUTH_ALLOWLIST: each entry needs key, host and paths, got {raw!r}"
+            f"MCP_OAUTH_ALLOWLIST: each entry needs key, host, paths and name, got {raw!r}"
         ) from error
     keys = [entry.key for entry in entries]
     if len(set(keys)) != len(keys):

@@ -6,17 +6,26 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
-from typing import Callable, Iterator, Tuple
+from typing import Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 import requests
 from authlib.integrations.flask_oauth2 import current_token, token_authenticated
 from authlib.integrations.sqla_oauth2 import create_bearer_token_validator
+from authlib.oauth2.rfc6749 import (
+    AuthorizationCodeGrant,
+    InvalidClientError,
+    InvalidGrantError,
+    InvalidScopeError,
+    RefreshTokenGrant,
+)
+from authlib.oauth2.rfc7009 import RevocationEndpoint
 from cachelib.serializers import RedisSerializer
 from flask import Flask, current_app, g, request
 from flask.wrappers import Response
@@ -30,15 +39,31 @@ from itsdangerous import URLSafeTimedSerializer
 from kafka import KafkaProducer
 from redis import Redis, StrictRedis
 from redis.exceptions import ConnectionError, RedisError, TimeoutError
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from werkzeug.datastructures import Headers
 from werkzeug.security import gen_salt
 
 from apigateway import cimd, extensions
 from apigateway.exceptions import CimdError, NoClientError, NotFoundError, ValidationError
-from apigateway.mcp_oauth import mcp_oauth_enabled, oauth_reply_headers
-from apigateway.models import AnonymousUser, OAuth2Client, OAuth2Token, Role, User
+from apigateway.mcp_oauth import (
+    ACCESS_TOKEN_SECONDS,
+    CHAIN_SECONDS,
+    hash_secret,
+    known_scope,
+    mcp_oauth_enabled,
+    oauth_reply_headers,
+)
+from apigateway.models import (
+    AnonymousUser,
+    McpConsentRequest,
+    McpGrant,
+    OAuth2Client,
+    OAuth2Code,
+    OAuth2Token,
+    Role,
+    User,
+)
 from apigateway.utils import GatewayResourceProtector, ProxyView
 
 
@@ -106,7 +131,15 @@ class AuthService(GatewayService):
         """
         super().init_app(app)
         bearer_cls = create_bearer_token_validator(extensions.db.session, OAuth2Token)
-        self.require_oauth.register_token_validator(bearer_cls())
+
+        class GatewayBearerTokenValidator(bearer_cls):
+            def authenticate_token(self, token_string):
+                token = super().authenticate_token(token_string)
+                # MCP OAuth (card 3.1d): a token with an audience is for scix-mcp only. This
+                # is the one validator of every /v1 route, so it is refused everywhere.
+                return None if token is not None and token.audience is not None else token
+
+        self.require_oauth.register_token_validator(GatewayBearerTokenValidator())
         self._register_hooks(app)
 
     def _register_hooks(self, app: Flask):
@@ -1271,6 +1304,9 @@ class SecurityService(GatewayService, Security):
 
         user = self.datastore.db.session.merge(user)
         user.password = password
+        # MCP OAuth (card 3.9c): a new password, by change or reset, signs every MCP app out.
+        # Same commit as the password. Personal tokens are not touched.
+        extensions.client_metadata_service.revoke_grants(McpGrant.user_id == user.fs_uniquifier)
         self.datastore.commit()
 
         return user
@@ -1476,6 +1512,9 @@ class ClientMetadataService(GatewayService):
     only for a signed-in user (card 2.5f, built by the caller). The rules themselves
     (allowlist, URL check, safe download, document check) are in cimd.py.
 
+    Phase 3 adds what authlib and the consent views need: the client lookup, the consent
+    request lookup, saving tokens and revoking grants.
+
     Settings are MCP_OAUTH_* (the service name), like phase 1, so every MCP OAuth setting
     has one prefix.
     """
@@ -1678,6 +1717,115 @@ class ClientMetadataService(GatewayService):
                     raise
         return self._rows_by_client_id(client_id).one()
 
+    def query_client(self, client_id: str) -> OAuth2Client | None:
+        """authlib's client lookup at /authorize, Allow, Deny and /token (cards 3.6e, 3.8d).
+
+        Only an app on the allowlist: an app taken off MCP_OAUTH_ALLOWLIST gets
+        invalid_client. Reads the stored row and never downloads. Personal clients never
+        match the allowlist, so they are never returned.
+
+        Args:
+            client_id (str): The client_id the app sent.
+
+        Returns:
+            OAuth2Client | None: The app's shared row, or None (authlib answers invalid_client).
+        """
+        if self.allowlist.match(client_id) is None:
+            return None
+        return self._rows_by_client_id(client_id).first()
+
+    def get_request(self, request_id: str, user: User) -> McpConsentRequest | None:
+        """A stored consent request of this user that has not expired (card 3.4e).
+
+        Args:
+            request_id (str): The id from the consent page's URL.
+            user (User): The signed-in user; a signed-out visitor matches nothing.
+
+        Returns:
+            McpConsentRequest | None: The row, or None if it is unknown, another user's, used
+                or expired.
+        """
+        return McpConsentRequest.query.filter(
+            McpConsentRequest.id == request_id,
+            McpConsentRequest.user_id == user.get_id(),
+            McpConsentRequest.expires_at > time.time(),
+        ).first()
+
+    def save_token(self, token: dict, request) -> None:
+        """Stores an MCP token that authlib issued at the code exchange or a refresh.
+
+        Only hashes are stored (card 3.1b); `token` is also the reply, so it keeps the plain
+        values. The access token lives 1 hour or until the chain's end, whichever comes first
+        (card 3.7c). A refresh keeps its chain's id and end, and marks the old refresh token
+        replaced in the same commit as the new token (cards 3.8a-b).
+
+        Args:
+            token (dict): The token values authlib generated.
+            request: authlib's OAuth2Request: a code exchange has `authorization_code`, a
+                refresh has `refresh_token`.
+
+        Raises:
+            InvalidGrantError: The refresh token's chain has ended.
+        """
+        old, code = request.refresh_token, request.authorization_code
+        source = old or code
+        now = int(time.time())
+        chain_ends_at = old.chain_ends_at if old else code.auth_time + CHAIN_SECONDS
+        # A refresh at or after the chain's end gets nothing (card 3.8a)
+        if chain_ends_at <= now:
+            raise InvalidGrantError()
+        token["expires_in"] = min(ACCESS_TOKEN_SECONDS, chain_ends_at - now)
+        if old:
+            old.refresh_token_revoked_at = now
+        extensions.db.session.add(
+            OAuth2Token(
+                **{
+                    **token,
+                    "access_token": hash_secret(token["access_token"]),
+                    "refresh_token": hash_secret(token["refresh_token"]),
+                },
+                client_id=request.client.id,
+                user_id=request.user.get_id(),
+                audience=self.get_service_config("RESOURCE"),
+                grant_id=source.grant_id,
+                grant_generation=source.grant_generation,
+                # Each consent (code) starts its own chain (card 3.7f)
+                chain_id=old.chain_id if old else secrets.token_urlsafe(32),
+                chain_ends_at=chain_ends_at,
+            )
+        )
+        extensions.db.session.commit()
+
+    def revoke_grants(self, grant_filter) -> int:
+        """Revokes the live grants that match `grant_filter`, with their tokens and codes.
+
+        The grant-lock rule (card 3.9d): lock the grant rows first, mark them revoked, then
+        delete. A token issuer locks the grant too, so its token is either committed before
+        (and deleted here) or it waits and then sees the grant revoked. Deleting first would
+        miss a token committed in between. Locked in id order, so two revokes of the same
+        grants (two password changes) cannot deadlock.
+        The grant rows stay (card 3.9a). No commit: the caller commits.
+
+        Args:
+            grant_filter: A filter on McpGrant, for example one user's grants.
+
+        Returns:
+            int: How many grants were revoked.
+        """
+        locked = (
+            McpGrant.query.with_entities(McpGrant.id)
+            .filter(grant_filter, McpGrant.revoked_at.is_(None))
+            .order_by(McpGrant.id)
+            .with_for_update()
+        )
+        grant_ids = [grant_id for (grant_id,) in locked]
+        McpGrant.query.filter(McpGrant.id.in_(grant_ids)).update(
+            {"revoked_at": int(time.time())}, synchronize_session=False
+        )
+        for model in (OAuth2Token, OAuth2Code):
+            model.query.filter(model.grant_id.in_(grant_ids)).delete(synchronize_session=False)
+        return len(grant_ids)
+
     def _rows_by_client_id(self, client_id: str):
         """Query for the client row with this client_id (unique index: at most one row)."""
         return OAuth2Client.query.filter_by(client_id=client_id)
@@ -1751,3 +1899,200 @@ class ClientMetadataService(GatewayService):
             self._release_slot(key, member)
             raise CimdError(cimd.TRY_AGAIN_LATER, f"fetch limit: {reason}", kind=cimd.LIMIT_HIT)
         return member
+
+
+def _lock_grant(grant_id: int) -> Optional[McpGrant]:
+    """The grant row, locked until the commit and read fresh, not from the session's memory.
+
+    Every token issuer locks the grant before it checks it, as every revoke does (card 3.9d).
+    None if an account delete removed the grant while we waited; the caller then refuses.
+    """
+    return McpGrant.query.filter_by(id=grant_id).with_for_update().populate_existing().first()
+
+
+class McpAuthorizationCodeGrant(AuthorizationCodeGrant):
+    """authlib's code grant for MCP apps: public apps (no secret), PKCE by McpCodeChallenge."""
+
+    TOKEN_ENDPOINT_AUTH_METHODS = ["none"]
+
+    def save_authorization_code(self, code, request):
+        """At Allow: saves the user's grant and the one-time code, as a hash (cards 3.6a-b, f)."""
+        session = extensions.db.session
+        user_id = request.user.get_id()
+        locked_grant = (
+            McpGrant.query.filter_by(user_id=user_id, client_id=request.client.client_id)
+            .with_for_update()
+            .populate_existing()
+        )
+        grant = locked_grant.first()
+        if grant is None:
+            # A first Allow. Two at the same moment both find no row: the second insert waits
+            # on the unique index and fails, its savepoint rolls back, and the read below then
+            # locks the row the first one committed (it was a 500 before). Any other insert
+            # failure leaves no row, and .one() raises.
+            try:
+                with session.begin_nested():
+                    session.add(
+                        McpGrant(
+                            user_id=user_id,
+                            client_id=request.client.client_id,
+                            scope="",
+                            generation=1,
+                            approved_at=int(time.time()),
+                        )
+                    )
+            except IntegrityError:
+                pass
+            grant = locked_grant.one()
+        if grant.revoked_at is not None:
+            # A new generation with only what is approved now: nothing from before comes back
+            grant.generation += 1
+            grant.revoked_at = None
+            grant.scope = ""
+        # The grant holds the union of all approvals; each code and token keeps its own scope
+        grant.scope = " ".join(sorted(set(grant.scope.split()) | set(request.scope.split())))
+        grant.approved_at = int(time.time())
+        session.add(
+            OAuth2Code(
+                code=hash_secret(code),
+                client_id=request.client.id,
+                user_id=user_id,
+                grant_id=grant.id,
+                grant_generation=grant.generation,
+                redirect_uri=request.payload.redirect_uri,
+                scope=request.scope,
+                code_challenge=request.payload.data["code_challenge"],
+                code_challenge_method="S256",
+            )
+        )
+        session.commit()
+
+    def query_authorization_code(self, code, client):
+        """At /token: the code, used up at once (cards 3.6g, 3.7a).
+
+        It is deleted before any other check, so a wrong verifier or redirect also uses it up,
+        and the delete count decides which of two requests with one code wins. An error reply
+        does not commit, but the app's teardown_request (app.py) does.
+        """
+        row = OAuth2Code.query.filter_by(code=hash_secret(code), client_id=client.id).first()
+        if row is None:
+            return None
+        grant = _lock_grant(row.grant_id)
+        used = OAuth2Code.query.filter_by(id=row.id).delete(synchronize_session=False)
+        current = (
+            grant is not None
+            and grant.revoked_at is None
+            and grant.generation == row.grant_generation
+        )
+        return row if used and current and not row.is_expired() else None
+
+    def delete_authorization_code(self, authorization_code):
+        # Nothing to do: query_authorization_code already used the code up
+        pass
+
+    def authenticate_user(self, authorization_code):
+        return User.query.filter_by(fs_uniquifier=authorization_code.user_id).first()
+
+
+class McpRefreshTokenGrant(RefreshTokenGrant):
+    """authlib's refresh grant for MCP apps: each refresh gives a new refresh token (card 3.8a).
+
+    The new token gets the scopes the app asks for that the old token holds; an app that asks
+    for none keeps the old token's scopes (card 3.8f). A narrower scope lasts for the rest of
+    the chain.
+    """
+
+    TOKEN_ENDPOINT_AUTH_METHODS = ["none"]
+    INCLUDE_NEW_REFRESH_TOKEN = True
+
+    def authenticate_refresh_token(self, refresh_token):
+        """The token row, or None (authlib answers invalid_grant) (cards 3.8a-c, 3.9d).
+
+        A refresh token that was already replaced is a reuse: its whole chain ends, the
+        grant's other chains keep working, and an alert line is logged (card 3.8b).
+        """
+        # grant_id set: MCP rows only, which the partial index on refresh_token covers
+        row = OAuth2Token.query.filter(
+            OAuth2Token.grant_id.isnot(None),
+            OAuth2Token.refresh_token == hash_secret(refresh_token),
+        ).first()
+        if row is None:
+            return None
+        grant = _lock_grant(row.grant_id)
+        # Read again under the lock: a revoke or a reuse may have deleted it, a refresh may
+        # have replaced it
+        row = OAuth2Token.query.filter_by(id=row.id).populate_existing().first()
+        if row is None:
+            return None
+        if row.refresh_token_revoked_at:
+            grant_id = row.grant_id  # the row is gone after the commit
+            deleted = OAuth2Token.query.filter_by(grant_id=grant_id, chain_id=row.chain_id).delete(
+                synchronize_session=False
+            )
+            extensions.db.session.commit()
+            # One fixed text, for the alert, and never a token
+            current_app.logger.error(
+                "MCP OAuth refresh token reused, chain ended: grant %s, %d tokens deleted",
+                grant_id,
+                deleted,
+            )
+            return None
+        # A chain past its end is refused by save_token. grant is None after an account delete,
+        # as in the code exchange above (its token rows are gone too, so this is a second check)
+        current = (
+            grant is not None
+            and grant.revoked_at is None
+            and grant.generation == row.grant_generation
+        )
+        return row if current else None
+
+    def authenticate_user(self, refresh_token):
+        return User.query.filter_by(fs_uniquifier=refresh_token.user_id).first()
+
+    def _validate_token_scope(self, token):
+        """Drops asked-for scopes the old token does not hold, as /authorize drops unknown ones.
+
+        authlib 1.9.10 refuses the whole refresh instead (invalid_scope), which signs the app
+        out when its access token expires (final review, 2026-12-09).
+        """
+        if self.request.payload.scope:
+            self.request.scope = known_scope(self.request.payload.scope, token.scope.split())
+            if not self.request.scope:
+                raise InvalidScopeError()
+
+    def issue_token(self, user, refresh_token):
+        # authlib's issue_token, with the scope checked above (none asked: the old token's)
+        return self.generate_token(
+            user=user,
+            scope=self.request.scope or refresh_token.get_scope(),
+            include_refresh_token=self.INCLUDE_NEW_REFRESH_TOKEN,
+        )
+
+    def revoke_old_credential(self, refresh_token):
+        # Nothing to do: save_token marked it replaced, in the commit of the new token
+        pass
+
+
+class McpRevocationEndpoint(RevocationEndpoint):
+    """RFC 7009 /oauth/revoke for MCP apps (card 3.9a): any token of a grant revokes the grant."""
+
+    def authenticate_endpoint_client(self, request):
+        # No secret (auth method none), and not query_client: an app taken off the allowlist
+        # must still be able to revoke (card 3.9e)
+        client = OAuth2Client.query.filter_by(client_id=request.payload.client_id).first()
+        if client is None:
+            raise InvalidClientError()
+        return client
+
+    def query_token(self, token_string, token_type_hint):
+        # Only hashes are stored. Both columns are searched (RFC 7009 allows it), MCP rows only.
+        hashed = hash_secret(token_string)
+        return OAuth2Token.query.filter(
+            OAuth2Token.grant_id.isnot(None),
+            or_(OAuth2Token.access_token == hashed, OAuth2Token.refresh_token == hashed),
+        ).first()
+
+    def revoke_token(self, token, request):
+        # The whole grant: every chain and the unused codes; the grant row stays, marked
+        extensions.client_metadata_service.revoke_grants(McpGrant.id == token.grant_id)
+        extensions.db.session.commit()
