@@ -2,15 +2,18 @@ import binascii
 import hashlib
 import json
 import os
+import secrets
+import time
 from copy import copy
 from datetime import datetime
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import requests
 from authlib.integrations.flask_oauth2 import current_token
+from authlib.oauth2 import OAuth2Error, OAuth2Request
+from authlib.oauth2.rfc6749.requests import BasicOAuth2Payload
 from flask import (
     current_app,
-    jsonify,
     make_response,
     redirect,
     render_template,
@@ -26,16 +29,26 @@ from werkzeug.security import gen_salt
 
 from apigateway import email_templates as templates
 from apigateway import exceptions, extensions, schemas
-from apigateway.cimd import INVALID_CLIENT_ID, INVALID_REDIRECT_URI
+from apigateway.cimd import (
+    CONSENT_EXPIRED,
+    INVALID_CLIENT_ID,
+    INVALID_REDIRECT_URI,
+    INVALID_REQUEST,
+)
 from apigateway.exceptions import CimdError
 from apigateway.mcp_oauth import (
+    REQUEST_SECONDS,
+    GatewayIssuerParameter,
     authorization_server_metadata,
     error_page_url,
     login_url,
     require_mcp_oauth,
+    website_url,
 )
 from apigateway.models import (
     EmailChangeRequest,
+    McpConsentRequest,
+    McpGrant,
     OAuth2Client,
     OAuth2Token,
     PasswordChangeRequest,
@@ -223,17 +236,28 @@ class AuthorizationServerMetadataView(Resource):
         return authorization_server_metadata(), 200
 
 
-class AuthorizeView(Resource):
-    """MCP OAuth: the sign-in start, /oauth/authorize (phase 2 part, plan steps 8 to 14).
-
-    In order: check the app's client_id URL; send a signed-out user to the website login;
-    make sure the app's shared row holds a fresh, checked document copy; check redirect_uri
-    against it. Any refusal goes to the website's error page with a fixed code,
-    never to redirect_uri, which is not trusted yet. Consent and the code come in phase 3.
-    """
+class McpOAuthResource(Resource):
+    """Base of the MCP OAuth sign-in endpoints a browser calls: authorize and consent."""
 
     # 404 while MCP OAuth is off
     decorators = [require_mcp_oauth]
+
+    def _reply(self, response):
+        # Sign-in replies carry the user's request and must never be cached. The proxy
+        # service's header filter keeps it, and Location, on /oauth/ paths (mcp_oauth).
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+class AuthorizeView(McpOAuthResource):
+    """MCP OAuth: the sign-in start, /oauth/authorize (plan steps 8 to 15).
+
+    In order: check the app's client_id URL; send a signed-out user to the website login;
+    make sure the app's shared row holds a fresh, checked document copy; check redirect_uri
+    against it. Any refusal so far goes to the website's error page with a fixed code,
+    never to redirect_uri, which is not trusted yet. Then authlib checks the rest of the
+    request (phase 3), which is stored for the website's consent page.
+    """
 
     def get(self):
         try:
@@ -253,9 +277,34 @@ class AuthorizeView(Resource):
         except CimdError as error:
             current_app.logger.info("MCP OAuth sign-in refused: %s (%s)", error.code, error.reason)
             return self._reply(redirect(error_page_url(error.code), code=302))
-        # Phase 3 continues here: the remaining request checks, then the consent page.
-        message = {"message": "Sign-in checks passed; consent is not built yet"}
-        return self._reply(make_response(jsonify(message), 501))
+        try:
+            # PKCE, resource, response_type and scope (cards 3.3a-c), checked by authlib
+            grant = extensions.oauth2_server.get_consent_grant(end_user=current_user)
+        except OAuth2Error as error:
+            # authlib refused before it checked the redirect_uri (a repeated parameter): the
+            # app is not told, the user sees the website's page
+            if error.redirect_uri is None:
+                return self._reply(redirect(error_page_url(INVALID_REQUEST), code=302))
+            # Otherwise the error goes back to the app, with state and iss (card 3.3d)
+            response = extensions.oauth2_server.handle_error_response(request, error)
+            GatewayIssuerParameter().add_issuer_parameter(extensions.oauth2_server, response)
+            return self._reply(response)
+        # Kept until the user decides (card 3.4e): under a random id, for this user only,
+        # for 10 minutes. The scope is the checked one, without unknown scopes (card 3.3c).
+        # One pending request per user: a new sign-in replaces the last, so repeated calls
+        # cannot fill the table.
+        McpConsentRequest.query.filter_by(user_id=current_user.get_id()).delete()
+        consent = McpConsentRequest(
+            id=secrets.token_urlsafe(32),
+            user_id=current_user.get_id(),
+            params={**request.args.to_dict(), "scope": grant.request.scope},
+            csrf_token=secrets.token_urlsafe(32),
+            expires_at=int(time.time()) + REQUEST_SECONDS,
+        )
+        extensions.db.session.add(consent)
+        extensions.db.session.commit()
+        page = website_url(current_app.config["MCP_OAUTH_CONSENT_PATH"], {"request": consent.id})
+        return self._reply(redirect(page, code=302))
 
     def _single(self, name: str, code: str) -> str:
         """The one value of a query parameter; missing or repeated is refused with `code`."""
@@ -264,11 +313,93 @@ class AuthorizeView(Resource):
             raise CimdError(code, f"{name} must be given exactly once")
         return values[0]
 
-    def _reply(self, response):
-        # Sign-in replies carry the user's request and must never be cached. The proxy
-        # service's header filter keeps it, and Location, on /oauth/ paths (mcp_oauth).
-        response.headers["Cache-Control"] = "no-store"
-        return response
+
+class ConsentView(McpOAuthResource):
+    """MCP OAuth: a stored sign-in request, read and answered by the website's consent page.
+
+    GET gives the page its data (card 3.4e). Allow and Deny are plain form posts here (card
+    3.4d), so the one-time code goes from the gateway to the app and never through website
+    scripts. The form carries the request's own CSRF token, so Flask's CSRF check is off.
+    """
+
+    decorators = [extensions.csrf.exempt, require_mcp_oauth]
+
+    def get(self, request_id):
+        row = extensions.client_metadata_service.get_request(request_id, current_user)
+        # The app's allowlist entry gives our name for it; an app taken off the list has none
+        entry = row and extensions.client_metadata_service.allowlist.match(row.params["client_id"])
+        if not entry:
+            return self._reply(make_response({"error": "consent_request_not_found"}, 404))
+        redirect_uri = row.params["redirect_uri"]
+        details = {
+            # Our name for the app, never the app's own (plan Q7a), and no logo
+            "app_name": entry.name,
+            "app_domain": entry.host,
+            "redirect_host": urlsplit(redirect_uri).hostname,
+            "redirect_uri": redirect_uri,
+            # Scope names only; the website words them
+            "scopes": row.params["scope"].split(),
+            "email": current_user.email,
+            "csrf_token": row.csrf_token,
+        }
+        return self._reply(make_response(details, 200))
+
+    def post(self, request_id):
+        row = extensions.client_metadata_service.get_request(request_id, current_user)
+        # Unknown, another user's, used or expired (card 3.4g): the website's error page
+        expired = self._reply(redirect(error_page_url(CONSENT_EXPIRED), code=302))
+        if row is None:
+            return expired
+        # Bytes, because compare_digest refuses text with non-ASCII characters
+        if not secrets.compare_digest(
+            request.form.get("csrf_token", "").encode(), row.csrf_token.encode()
+        ):
+            return self._reply(make_response({"error": "invalid_csrf_token"}, 403))
+        decision = request.form.get("decision")
+        if decision not in ("allow", "deny"):
+            return self._reply(make_response({"error": "invalid_decision"}, 400))
+        # An app taken off the allowlist since the page loaded: the website's error page.
+        # authlib would answer the browser with JSON (card 3.5a wants the page).
+        if extensions.client_metadata_service.allowlist.match(row.params["client_id"]) is None:
+            return self._reply(redirect(error_page_url(INVALID_CLIENT_ID), code=302))
+        # Used once: of two posts at the same time, only the one that deletes the row goes on
+        if not McpConsentRequest.query.filter_by(id=row.id).delete():
+            return expired
+        extensions.db.session.commit()
+        # authlib checks the stored request again (the app still on the allowlist, its
+        # redirect still listed: card 3.6e), then redirects to the app with the code or
+        # access_denied, and state and iss (cards 3.6c-d). Allow ends in
+        # McpAuthorizationCodeGrant.save_authorization_code.
+        stored = OAuth2Request("GET", request.url)
+        stored.payload = BasicOAuth2Payload(row.params)
+        server = extensions.oauth2_server
+        user = current_user if decision == "allow" else None
+        response = server.create_authorization_response(
+            stored, user, server.get_authorization_grant(stored)
+        )
+        return self._reply(response)
+
+
+class TokenView(Resource):
+    """MCP OAuth: /oauth/token, the code exchange and refresh (cards 3.7, 3.8).
+
+    authlib does the work, with the grants registered in extensions.py. Apps call it with no
+    cookie, so Flask's CSRF check is off (card 3.7d).
+    """
+
+    decorators = [extensions.csrf.exempt, require_mcp_oauth]
+
+    def post(self):
+        return extensions.oauth2_server.create_token_response()
+
+
+class RevokeView(Resource):
+    """MCP OAuth: /oauth/revoke (RFC 7009, card 3.9a), called by apps with no cookie."""
+
+    decorators = [extensions.csrf.exempt, require_mcp_oauth]
+
+    def post(self):
+        return extensions.oauth2_server.create_endpoint_response("revocation")
 
 
 class OAuthProtectedView(Resource):
@@ -331,6 +462,15 @@ class UserManagementView(Resource):
     @login_required
     @require_non_anonymous_bootstrap_user
     def delete(self):
+        # MCP OAuth: revoke the user's grants first, as a new password does (card 3.9c). A token
+        # issuer locks the grant before it writes a token that points at the user row; taking
+        # the grants first, in that same order, means the two cannot deadlock on the grants
+        # revoked here. If the user approves an app again before the user row is deleted,
+        # Postgres may abort the delete or that sign-in with a deadlock error; a retry works.
+        # The revoke commits on its own: session_scope below is app.db, another connection,
+        # which would wait for these locks forever.
+        extensions.client_metadata_service.revoke_grants(McpGrant.user_id == current_user.get_id())
+        extensions.db.session.commit()
         with current_app.session_scope() as session:
             user: User = session.query(User).filter_by(fs_uniquifier=current_user.get_id()).first()
             logout_user()

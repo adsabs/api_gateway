@@ -11,7 +11,7 @@ from sqlalchemy import text
 from apigateway import extensions
 from apigateway.app import create_app
 from apigateway.cimd import FetchedDocument
-from apigateway.models import base_model
+from apigateway.models import User, base_model
 from apigateway.tests.testhelper_cimd_documents import real_document
 
 
@@ -303,3 +303,21 @@ def listen(caplog):
     yield _listen
     for service_logger in loggers:
         service_logger.removeHandler(caplog.handler)
+
+
+@pytest.fixture()
+def users():
+    # Alice and Bob, two signed-up users, for the MCP OAuth phase 3 tests
+    alice = User(email="alice@example.org", fs_uniquifier="alice", active=True)
+    bob = User(email="bob@example.org", fs_uniquifier="bob", active=True)
+    extensions.db.session.add_all([alice, bob])
+    extensions.db.session.commit()
+    return alice, bob
+
+
+@pytest.fixture()
+def signed_in(users):
+    """Alice signed in, as a real user row. A test switches with `signed_in.return_value`."""
+    with patch("flask_login.utils._get_user") as get_user:
+        get_user.return_value = users[0]
+        yield get_user

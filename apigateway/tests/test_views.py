@@ -196,6 +196,7 @@ class TestOAuthReplyHeaders:
     OAUTH_HEADERS = {
         "Location": "https://app.example/cb",
         "Cache-Control": "no-store",
+        "Pragma": "no-cache",
     }
 
     def _client(self, make_app):
@@ -666,7 +667,9 @@ class TestAuthorizeView:
     def test_signed_in_passes_phase_2_checks(self, client, fake_downloads, mock_regular_user):
         response = self.authorize(client)
 
-        assert response.status_code == 501
+        # Phase 3 checks next: with no PKCE the error goes back to the app (test_mcp_consent.py)
+        assert response.status_code == 302
+        assert response.headers["Location"].startswith(self.REDIRECT + "?error=invalid_request")
         assert response.headers["Cache-Control"] == "no-store"
         assert fake_downloads.calls == [CLAUDE_CODE]
         # The download counts against the signed-in user's own limit

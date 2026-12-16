@@ -1,3 +1,4 @@
+from authlib.oauth2 import OAuth2Error
 from werkzeug.exceptions import HTTPException
 
 
@@ -82,3 +83,14 @@ class CimdError(Exception):
         self.code = code
         self.reason = reason
         self.kind = kind
+
+
+class InvalidTargetError(OAuth2Error):
+    """
+    Exception raised when an app's `resource` is not our MCP server's URL (RFC 8707, card 3.3b)
+
+    authlib has no class for this error. The app gets invalid_target, never free text.
+    """
+
+    error = "invalid_target"
+    description = "The app's request is not valid. Contact the app's support."

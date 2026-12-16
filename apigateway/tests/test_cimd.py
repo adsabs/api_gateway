@@ -115,7 +115,7 @@ class TestCheckClientIdUrl:
 
 def entry(**fields):
     """One valid allowlist entry; fields override."""
-    return {"key": "a", "host": "claude.ai", "paths": ["/x"], **fields}
+    return {"key": "a", "host": "claude.ai", "paths": ["/x"], "name": "A", **fields}
 
 
 class TestParseAllowlist:
@@ -125,6 +125,7 @@ class TestParseAllowlist:
             "claude.ai",
             ["not-an-object"],
             [{"key": "a", "host": "claude.ai"}],
+            [{"key": "a", "host": "claude.ai", "paths": ["/x"]}],  # no name (phase 3)
             [entry(), entry(host="vscode.dev")],  # one key used twice
         ],
     )

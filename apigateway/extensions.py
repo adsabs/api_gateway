@@ -1,4 +1,5 @@
 from authlib.integrations.flask_oauth2 import AuthorizationServer
+from authlib.oauth2.rfc6750 import BearerTokenGenerator
 from flask_cors import CORS
 from flask_login import LoginManager
 from flask_marshmallow import Marshmallow
@@ -6,7 +7,7 @@ from flask_sqlalchemy import SQLAlchemy as FlaskSQLAlchemy
 from flask_talisman import Talisman
 from flask_wtf import CSRFProtect
 
-from apigateway.mcp_oauth import GatewayIssuerParameter
+from apigateway.mcp_oauth import GatewayIssuerParameter, McpCodeChallenge, new_token
 from apigateway.models import base_model
 from apigateway.services import (
     AuthService,
@@ -14,6 +15,9 @@ from apigateway.services import (
     ClientMetadataService,
     KafkaProducerService,
     LimiterService,
+    McpAuthorizationCodeGrant,
+    McpRefreshTokenGrant,
+    McpRevocationEndpoint,
     ProxyService,
     RedisService,
     SecurityService,
@@ -30,6 +34,15 @@ oauth2_server = AuthorizationServer()
 # MCP OAuth: add `iss` to sign-in redirects. Registered here, once, because
 # create_app() can run many times (tests) and each call would add it again.
 oauth2_server.register_extension(GatewayIssuerParameter())
+# MCP OAuth phase 3, registered once here for the same reason: apps sign in with the code
+# grant and PKCE, renew with rotating refresh tokens and disconnect with RFC 7009 revoke.
+oauth2_server.register_grant(McpAuthorizationCodeGrant, [McpCodeChallenge()])
+oauth2_server.register_grant(McpRefreshTokenGrant)
+oauth2_server.register_endpoint(McpRevocationEndpoint)
+# MCP tokens (scixmcp_ + 40 characters) for both grants. Per grant type, because init_app
+# replaces the "default" generator.
+for _grant_type in ("authorization_code", "refresh_token"):
+    oauth2_server.register_token_generator(_grant_type, BearerTokenGenerator(new_token, new_token))
 
 # Security
 csrf = CSRFProtect()
