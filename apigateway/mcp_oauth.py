@@ -1,6 +1,7 @@
 """MCP OAuth: the gateway as the sign-in server for the SciX MCP server. Grows phase by phase."""
 
 import hashlib
+import re
 import secrets
 import string
 from functools import wraps
@@ -36,6 +37,45 @@ OAUTH_REPLY_HEADERS = ("Location", "Cache-Control", "Pragma")
 REQUEST_SECONDS = CODE_SECONDS = 600
 ACCESS_TOKEN_SECONDS = 3600
 CHAIN_SECONDS = 30 * 24 * 3600
+# RFC 8693 token exchange (phase 4, card 4.3): scix-mcp trades an MCP access token for a
+# short API token. Both sides are access tokens; no other token type is accepted.
+TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
+ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
+
+# The calls an exchanged API token may make (card 4.4): the 17 that scix-mcp's tools make,
+# by method, path inside the /v1 mount, and the scope each needs. mcp:write also passes the
+# mcp:read rows (plan decision 10). Bodies are not checked; biblib checks ownership.
+READ_SCOPE = "mcp:read"
+WRITE_SCOPE = "mcp:write"
+# scix-mcp's libraryIdSegment rule
+_ID = r"[A-Za-z0-9_-]{1,64}"
+# One decoded path segment, but not "." or "..": the proxy joins the path onto the service
+# URL, which would turn a dot segment into a call to another endpoint. urljoin also cuts a
+# segment at ?, # or ; and drops whitespace, so those characters are refused too. requests
+# decodes unreserved escapes such as %2e back to a dot, so % is refused (no bibcode has it).
+_BIBCODE = r"(?!\.\.?$)[^/?#;%\s\x00-\x1f\x7f]+"
+ALLOWED_CALLS = tuple(
+    (method, re.compile(path), scope)
+    for method, path, scope in (
+        ("GET", "/search/query", READ_SCOPE),
+        ("POST", "/export/[a-z]+", READ_SCOPE),
+        ("POST", "/metrics", READ_SCOPE),
+        ("GET", "/biblib/libraries", READ_SCOPE),
+        ("GET", f"/biblib/libraries/{_ID}", READ_SCOPE),
+        ("GET", f"/biblib/permissions/{_ID}", READ_SCOPE),
+        ("GET", f"/biblib/notes/{_ID}/{_BIBCODE}", READ_SCOPE),
+        ("POST", "/biblib/libraries", WRITE_SCOPE),
+        ("DELETE", f"/biblib/documents/{_ID}", WRITE_SCOPE),
+        ("PUT", f"/biblib/documents/{_ID}", WRITE_SCOPE),
+        ("POST", f"/biblib/documents/{_ID}", WRITE_SCOPE),
+        ("POST", f"/biblib/libraries/operations/{_ID}", WRITE_SCOPE),
+        ("POST", f"/biblib/permissions/{_ID}", WRITE_SCOPE),
+        ("POST", f"/biblib/transfer/{_ID}", WRITE_SCOPE),
+        ("PUT", f"/biblib/notes/{_ID}/{_BIBCODE}", WRITE_SCOPE),
+        ("POST", f"/biblib/notes/{_ID}/{_BIBCODE}", WRITE_SCOPE),
+        ("DELETE", f"/biblib/notes/{_ID}/{_BIBCODE}", WRITE_SCOPE),
+    )
+)
 
 
 def oauth_reply_headers(path: str) -> tuple:
@@ -63,6 +103,19 @@ def new_token(**_kwargs) -> str:
     """
     alphabet = string.ascii_letters + string.digits
     return "scixmcp_" + "".join(secrets.choice(alphabet) for _ in range(40))
+
+
+def allowed_call(method: str, path: str, scopes: list) -> bool:
+    """True if an exchanged API token with `scopes` may make this call (card 4.4).
+
+    `path` is Flask's request.path (inside the /v1 mount). The whole path must match a row.
+    """
+    return any(
+        method == allowed_method
+        and pattern.fullmatch(path)
+        and (scope in scopes or WRITE_SCOPE in scopes)
+        for allowed_method, pattern, scope in ALLOWED_CALLS
+    )
 
 
 def mcp_oauth_enabled(config=None) -> bool:

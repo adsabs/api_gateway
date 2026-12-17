@@ -384,7 +384,7 @@ class ConsentView(McpOAuthResource):
 
 
 class TokenView(Resource):
-    """MCP OAuth: /oauth/token, the code exchange and refresh (cards 3.7, 3.8).
+    """MCP OAuth: /oauth/token, the code exchange, refresh and token exchange (3.7, 3.8, 4.3).
 
     authlib does the work, with the grants registered in extensions.py. Apps call it with no
     cookie, so Flask's CSRF check is off (card 3.7d).

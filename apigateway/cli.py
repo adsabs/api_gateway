@@ -4,7 +4,7 @@ import time
 import click
 from flask import current_app
 from flask.cli import FlaskGroup
-from sqlalchemy import and_
+from sqlalchemy import and_, or_
 
 from apigateway.app import create_app
 from apigateway.mcp_oauth import CODE_SECONDS
@@ -130,11 +130,20 @@ def cleanup_tokens():
         # MCP OAuth (card 3.10): a chain's rows, replaced refresh tokens included, stay
         # until its 30-day end, so a reuse can still end the chain; then all go. Expired
         # codes and consent requests go too. Grant rows stay (card 3.10b).
+        # Phase 4: an exchanged API token (no audience) goes when it expires; nothing
+        # refers to it after that.
         now = int(time.time())
         session = current_app.db.session
         mcp_deleted = [
             session.query(OAuth2Token)
-            .filter(OAuth2Token.grant_id.isnot(None), OAuth2Token.chain_ends_at <= now)
+            .filter(
+                OAuth2Token.grant_id.isnot(None),
+                or_(
+                    OAuth2Token.chain_ends_at <= now,
+                    OAuth2Token.audience.is_(None)
+                    & (OAuth2Token.issued_at + OAuth2Token.expires_in < now),
+                ),
+            )
             .delete(synchronize_session=False),
             session.query(OAuth2Code)
             .filter(OAuth2Code.auth_time < now - CODE_SECONDS)
