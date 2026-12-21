@@ -1,3 +1,4 @@
+import secrets
 import time
 from typing import List
 
@@ -164,9 +165,21 @@ class OAuth2Client(base_model, OAuth2ClientMixin):
     def check_redirect_uri(self, redirect_uri) -> bool:
         """Our redirect rules (loopback with any port, https on the app's host), not equality.
 
-        Only authlib calls this, and authlib only gets MCP app rows (query_client).
+        Only authlib calls this. authlib gets MCP app rows and scix-mcp's
+        exchange client (query_client); the exchange client never gets here, because
+        /authorize refuses its client_id first (check_client_id).
         """
         return redirect_uri_allowed(redirect_uri, self.redirect_uris, self.client_id)
+
+    def check_client_secret(self, client_secret) -> bool:
+        """True if `client_secret` is this client's secret (the token exchange, card 4.2).
+
+        authlib's version raises TypeError, so a 500, for a row with no secret (every MCP app
+        row) and for non-ASCII text. Bytes avoid both; the compare stays constant-time.
+        """
+        return self.client_secret is not None and secrets.compare_digest(
+            self.client_secret.encode(), client_secret.encode()
+        )
 
     def gen_salt(self):
         self.reset_client_id()

@@ -18,6 +18,7 @@ from apigateway.services import (
     McpAuthorizationCodeGrant,
     McpRefreshTokenGrant,
     McpRevocationEndpoint,
+    McpTokenExchangeGrant,
     ProxyService,
     RedisService,
     SecurityService,
@@ -39,6 +40,8 @@ oauth2_server.register_extension(GatewayIssuerParameter())
 oauth2_server.register_grant(McpAuthorizationCodeGrant, [McpCodeChallenge()])
 oauth2_server.register_grant(McpRefreshTokenGrant)
 oauth2_server.register_endpoint(McpRevocationEndpoint)
+# MCP OAuth phase 4: scix-mcp trades an MCP token for an API token (RFC 8693, card 4.3)
+oauth2_server.register_grant(McpTokenExchangeGrant)
 # MCP tokens (scixmcp_ + 40 characters) for both grants. Per grant type, because init_app
 # replaces the "default" generator.
 for _grant_type in ("authorization_code", "refresh_token"):

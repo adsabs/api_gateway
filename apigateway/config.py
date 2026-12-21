@@ -163,6 +163,15 @@ MCP_OAUTH_ERROR_PAGE_PATH = "/user/account/oauth-error"
 # The consent page (nectar, card 3.4) gets ?request=<id> and reads the details from the
 # gateway. Built in nectar src/pages/user/account/oauth-consent.tsx (same branch).
 MCP_OAUTH_CONSENT_PATH = "/user/account/oauth-consent"
+# scix-mcp's client for the token exchange (phase 4, card 4.2): config only, no database row.
+# It sends these with HTTP Basic auth. No secret (the default) means every exchange is
+# refused with invalid_client. Dev, QA and prod set the secret from a BeeHive Secret, as
+# env MCP_OAUTH_EXCHANGE_SECRET: not a config key, because adsmutils logs the value of each
+# config key it overrides from env.
+# Must equal scix-mcp's SCIX_OAUTH_CLIENT_ID and SCIX_OAUTH_CLIENT_SECRET. Spaces and line
+# ends are cut, as scix-mcp does, so a Secret made from a file still matches.
+MCP_OAUTH_EXCHANGE_CLIENT_ID = "scix-mcp"
+MCP_OAUTH_EXCHANGE_CLIENT_SECRET = (environ.get("MCP_OAUTH_EXCHANGE_SECRET") or "").strip() or None
 
 # Session
 PERMANENT_SESSION_LIFETIME = 3600 * 24 * 365.25  # 1 year in seconds

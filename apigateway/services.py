@@ -20,11 +20,15 @@ from authlib.integrations.flask_oauth2 import current_token, token_authenticated
 from authlib.integrations.sqla_oauth2 import create_bearer_token_validator
 from authlib.oauth2.rfc6749 import (
     AuthorizationCodeGrant,
+    BaseGrant,
     InvalidClientError,
     InvalidGrantError,
+    InvalidRequestError,
     InvalidScopeError,
     RefreshTokenGrant,
+    TokenEndpointMixin,
 )
+from authlib.oauth2.rfc6750 import InsufficientScopeError, InvalidTokenError
 from authlib.oauth2.rfc7009 import RevocationEndpoint
 from cachelib.serializers import RedisSerializer
 from flask import Flask, current_app, g, request
@@ -48,7 +52,10 @@ from apigateway import cimd, extensions
 from apigateway.exceptions import CimdError, NoClientError, NotFoundError, ValidationError
 from apigateway.mcp_oauth import (
     ACCESS_TOKEN_SECONDS,
+    ACCESS_TOKEN_TYPE,
     CHAIN_SECONDS,
+    TOKEN_EXCHANGE_GRANT_TYPE,
+    allowed_call,
     hash_secret,
     known_scope,
     mcp_oauth_enabled,
@@ -138,6 +145,25 @@ class AuthService(GatewayService):
                 # MCP OAuth (card 3.1d): a token with an audience is for scix-mcp only. This
                 # is the one validator of every /v1 route, so it is refused everywhere.
                 return None if token is not None and token.audience is not None else token
+
+            def validate_token(self, token, scopes, oauth_request):
+                # Personal and website tokens (no grant): the route's scopes, as before
+                if token is None or token.grant_id is None:
+                    return super().validate_token(token, scopes, oauth_request)
+                # MCP OAuth phase 4 (cards 4.4, 4.5): an API token from the token exchange,
+                # the only kind with a grant that gets here. authlib's expiry check only:
+                # the route's scopes are skipped (D3).
+                super().validate_token(token, None, oauth_request)
+                # Revoke, refresh reuse, password change and user delete delete its row;
+                # taking the app off the allowlist does not, so that is checked here
+                allowlist = extensions.client_metadata_service.allowlist
+                if allowlist.match(token.client.client_id) is None:
+                    raise InvalidTokenError(
+                        realm=self.realm, extra_attributes=self.extra_attributes
+                    )
+                # Only the calls scix-mcp makes, each with its scope
+                if not allowed_call(request.method, request.path, token.get_scope().split()):
+                    raise InsufficientScopeError()
 
         self.require_oauth.register_token_validator(GatewayBearerTokenValidator())
         self._register_hooks(app)
@@ -879,6 +905,9 @@ class LimiterService(GatewayService, Limiter):
         Returns:
             str: The scope for the rate limit.
         """
+        # MCP OAuth phase 4 (card 4.5b): one count per user for all their MCP apps
+        if current_token and current_token.grant_id is not None:
+            return "{email}:mcp".format(email=current_token.user.email)
         if current_token:
             return "{email}:{client}".format(
                 email=current_token.user.email, client=current_token.client_id
@@ -1722,7 +1751,8 @@ class ClientMetadataService(GatewayService):
 
         Only an app on the allowlist: an app taken off MCP_OAUTH_ALLOWLIST gets
         invalid_client. Reads the stored row and never downloads. Personal clients never
-        match the allowlist, so they are never returned.
+        match the allowlist, so they are never returned. Phase 4 (card 4.2): scix-mcp's client
+        for the token exchange comes from config, with no row (D1).
 
         Args:
             client_id (str): The client_id the app sent.
@@ -1730,6 +1760,12 @@ class ClientMetadataService(GatewayService):
         Returns:
             OAuth2Client | None: The app's shared row, or None (authlib answers invalid_client).
         """
+        if client_id == self.get_service_config("EXCHANGE_CLIENT_ID"):
+            # Never added to the session. With no secret set, its secret check fails. Its
+            # auth method is authlib's default, client_secret_basic, so the code and refresh
+            # grants (auth "none") refuse it.
+            secret = self.get_service_config("EXCHANGE_CLIENT_SECRET")
+            return OAuth2Client(client_id=client_id, client_secret=secret)
         if self.allowlist.match(client_id) is None:
             return None
         return self._rows_by_client_id(client_id).first()
@@ -2096,3 +2132,86 @@ class McpRevocationEndpoint(RevocationEndpoint):
         # The whole grant: every chain and the unused codes; the grant row stays, marked
         extensions.client_metadata_service.revoke_grants(McpGrant.id == token.grant_id)
         extensions.db.session.commit()
+
+
+class McpTokenExchangeGrant(BaseGrant, TokenEndpointMixin):
+    """RFC 8693 token exchange for scix-mcp (card 4.3): an MCP access token for an API token.
+
+    The API token is for the same user, grant and chain, with the MCP token's scope and at
+    most its remaining lifetime. It has no audience, so /v1 accepts it, but only for the calls
+    scix-mcp makes (mcp_oauth.allowed_call). Stored plain, like personal tokens (D2). No
+    refresh token. authlib 1.9.10 has no RFC 8693 code.
+    """
+
+    GRANT_TYPE = TOKEN_EXCHANGE_GRANT_TYPE
+
+    def validate_token_request(self):
+        try:
+            self.request.client = self.authenticate_token_endpoint_client()
+        except UnicodeDecodeError:
+            # authlib reads the Basic header as UTF-8 and raises on other bytes (was a 500)
+            raise InvalidClientError(status_code=401)
+        data = self.request.payload.data
+        if not data.get("subject_token"):
+            raise InvalidRequestError("'subject_token' is required")
+        # An access token in, an access token out; requested_token_type is optional
+        subject_type = data.get("subject_token_type")
+        requested_type = data.get("requested_token_type", ACCESS_TOKEN_TYPE)
+        if subject_type != ACCESS_TOKEN_TYPE or requested_type != ACCESS_TOKEN_TYPE:
+            raise InvalidRequestError("Only access tokens can be exchanged")
+
+    def create_token_response(self):
+        session = extensions.db.session
+        service = extensions.client_metadata_service
+        subject_hash = hash_secret(self.request.payload.data["subject_token"])
+        # MCP access tokens only: a refresh token's hash is in the other column; personal
+        # and exchanged tokens have no audience
+        subject = OAuth2Token.query.filter(
+            OAuth2Token.audience == service.get_service_config("RESOURCE"),
+            OAuth2Token.access_token == subject_hash,
+        ).first()
+        if subject is None:
+            raise InvalidGrantError()
+        grant = _lock_grant(subject.grant_id)
+        # Read again under the lock: a revoke or a refresh-token reuse may have deleted it
+        subject = OAuth2Token.query.filter_by(id=subject.id).populate_existing().first()
+        now = int(time.time())
+        # expires_in 0 would mean "never expires", so only a positive rest is issued
+        expires_in = subject.expires_at() - now if subject else 0
+        # grant is None after an account delete, as in the code and refresh checks above. Its
+        # token rows go with it, so expires_in is already 0 then; this keeps a later change
+        # to that check from turning a gone grant into a 500.
+        if (
+            expires_in <= 0
+            or grant is None
+            or grant.revoked_at is not None
+            or grant.generation != subject.grant_generation
+            or service.allowlist.match(subject.client.client_id) is None
+        ):
+            raise InvalidGrantError()
+        token = {
+            "access_token": gen_salt(40),
+            "issued_token_type": ACCESS_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "scope": subject.scope,
+        }
+        session.add(
+            OAuth2Token(
+                access_token=token["access_token"],
+                token_type="Bearer",
+                scope=subject.scope,
+                issued_at=now,
+                expires_in=expires_in,
+                # The app's shared row, so the allowlist check on each call finds the app
+                client_id=subject.client_id,
+                user_id=subject.user_id,
+                # Copied, so a revoke, a refresh-token reuse or the chain end deletes it too
+                grant_id=subject.grant_id,
+                grant_generation=subject.grant_generation,
+                chain_id=subject.chain_id,
+                chain_ends_at=subject.chain_ends_at,
+            )
+        )
+        session.commit()
+        return 200, token, self.TOKEN_RESPONSE_HEADER
