@@ -45,6 +45,8 @@ ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
 # The calls an exchanged API token may make (card 4.4): the 17 that scix-mcp's tools make,
 # by method, path inside the /v1 mount, and the scope each needs. mcp:write also passes the
 # mcp:read rows (plan decision 10). Bodies are not checked; biblib checks ownership.
+# scix-mcp's test/gateway-contract.test.ts holds a copy and runs every tool against it:
+# change both together.
 READ_SCOPE = "mcp:read"
 WRITE_SCOPE = "mcp:write"
 # scix-mcp's libraryIdSegment rule

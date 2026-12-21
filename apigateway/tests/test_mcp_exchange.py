@@ -182,6 +182,7 @@ class TestExchange(McpApiTests):
             "grant revoked",
             "older generation",
             "app off the allowlist",
+            "grant gone, token row kept",
         ],
     )
     def test_subject_refusals(self, client, app, cimd_service, monkeypatch, case):
@@ -210,8 +211,12 @@ class TestExchange(McpApiTests):
             McpGrant.query.update({"revoked_at": now})
         elif case == "older generation":
             McpGrant.query.update({"generation": 2})
-        else:
+        elif case == "app off the allowlist":
             monkeypatch.setattr(cimd_service, "allowlist", cimd.Allowlist(()))
+        else:
+            # Not reachable today (an account delete takes the token rows too): the grant
+            # lock finds no grant while the token row is still there. Was a 500.
+            monkeypatch.setattr(apigateway.services, "_lock_grant", lambda grant_id: None)
         extensions.db.session.commit()
         rows = OAuth2Token.query.count()
 

@@ -2178,8 +2178,12 @@ class McpTokenExchangeGrant(BaseGrant, TokenEndpointMixin):
         now = int(time.time())
         # expires_in 0 would mean "never expires", so only a positive rest is issued
         expires_in = subject.expires_at() - now if subject else 0
+        # grant is None after an account delete, as in the code and refresh checks above. Its
+        # token rows go with it, so expires_in is already 0 then; this keeps a later change
+        # to that check from turning a gone grant into a 500.
         if (
             expires_in <= 0
+            or grant is None
             or grant.revoked_at is not None
             or grant.generation != subject.grant_generation
             or service.allowlist.match(subject.client.client_id) is None
