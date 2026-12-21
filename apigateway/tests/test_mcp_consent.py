@@ -308,6 +308,40 @@ class TestAllowAndDeny(McpFlowTests):
         assert response.headers["Location"].endswith("?error=invalid_client_id")
         assert (McpGrant.query.count(), OAuth2Code.query.count()) == (0, 0)
 
+    @pytest.mark.parametrize("decision", ["allow", "deny"])
+    @pytest.mark.parametrize(
+        "change, code",
+        [
+            # The app's row is gone (dev test P3-18): on the allowlist, but no row
+            (
+                {"client_id": "https://chatgpt.com/oauth/codex/gone/client.json"},
+                "invalid_client_id",
+            ),
+            # The app's document no longer lists the stored redirect (dev test P3-19)
+            ({"redirect_uri": "https://example.org/cb"}, "invalid_redirect_uri"),
+        ],
+    )
+    def test_app_changed_after_the_page_gets_the_error_page_not_json(
+        self, client, request_id, cimd_service, monkeypatch, change, code, decision
+    ):
+        # Arrange
+        # The stored request is changed the way a changed app would look at Allow. The gone
+        # client_id matches the codex allowlist entry, so only the missing row refuses it.
+        csrf = self.csrf(request_id)
+        row = McpConsentRequest.query.get(request_id)
+        row.params = {**row.params, **change}
+        extensions.db.session.commit()
+
+        # Act
+        response = self.post(client, request_id, csrf_token=csrf, decision=decision)
+
+        # Assert
+        # The browser shows this reply: the website's error page, never authlib's JSON 400
+        assert_error_page(response, code)
+        assert (McpGrant.query.count(), OAuth2Code.query.count()) == (0, 0)
+        # Checked before the request is used up
+        assert McpConsentRequest.query.count() == 1
+
 
 class TestSwitchAndCsrf:
     @pytest.mark.parametrize(

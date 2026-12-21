@@ -361,10 +361,15 @@ class ConsentView(McpOAuthResource):
         decision = request.form.get("decision")
         if decision not in ("allow", "deny"):
             return invalid
-        # An app taken off the allowlist since the page loaded: the website's error page.
-        # authlib would answer the browser with JSON (card 3.5a wants the page).
-        if extensions.client_metadata_service.allowlist.match(row.params["client_id"]) is None:
+        # The app changed since the page loaded: taken off the allowlist, its row gone, or its
+        # document no longer lists this redirect. authlib checks the same things below, but
+        # answers the browser with JSON (card 3.5a wants the page), so they are checked here
+        # first, before the request is used up. query_client reads the row and never downloads.
+        client = extensions.client_metadata_service.query_client(row.params["client_id"])
+        if client is None:
             return self._reply(redirect(error_page_url(INVALID_CLIENT_ID), code=302))
+        if not client.check_redirect_uri(row.params["redirect_uri"]):
+            return self._reply(redirect(error_page_url(INVALID_REDIRECT_URI), code=302))
         # Used once: of two posts at the same time, only the one that deletes the row goes on
         if not McpConsentRequest.query.filter_by(id=row.id).delete():
             return expired
